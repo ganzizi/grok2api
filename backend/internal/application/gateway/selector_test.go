@@ -2339,3 +2339,85 @@ func (f failingConcurrencyLimiter) Acquire(context.Context, string, int) (func()
 func (f failingConcurrencyLimiter) Current(context.Context, string) (int, error) {
 	return 0, nil
 }
+
+func TestSelectorHealthyThinkingClearsStrikeAfterThreeConsecutive(t *testing.T) {
+	ctx := context.Background()
+	database, err := relational.OpenSQLite(ctx, filepath.Join(t.TempDir(), "healthy-thinking-clear.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if err := database.InitializeSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+	accounts := relational.NewAccountRepository(database)
+	cred, _, err := accounts.UpsertByIdentity(ctx, account.Credential{
+		Provider: account.ProviderBuild, Name: "thinking-recover", SourceKey: "thinking-recover", EncryptedAccessToken: "encrypted",
+		Enabled: true, AuthStatus: account.AuthStatusActive, Priority: 10, MaxConcurrent: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := accounts.UpdateHealth(ctx, cred.ID, cred.Provider, 0, nil, lastErrorMissingThinking, false); err != nil {
+		t.Fatal(err)
+	}
+	staleCred, err := accounts.Get(ctx, cred.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	selector := NewSelector(accounts, memory.NewConcurrencyLimiter(), memory.NewStickyStore(), nil, time.Hour, 30*time.Second, 30*time.Minute, 500*time.Millisecond)
+
+	// 第 1、2 次正常思考不清除标记。
+	for i := 1; i <= 2; i++ {
+		cleared, streak, err := selector.recordHealthyThinking(ctx, staleCred)
+		if err != nil || cleared || streak != i {
+			t.Fatalf("turn %d = (cleared=%t, streak=%d, err=%v)", i, cleared, streak, err)
+		}
+	}
+	// 收到跨实例新的缺思考冷却广播时应重置计数。
+	futureCooldown := time.Now().UTC().Add(time.Hour)
+	selector.ApplyInvalidation(repository.InvalidationEvent{
+		Kind: repository.InvalidationAccountHealthChanged, Provider: cred.Provider, AccountID: cred.ID,
+		CooldownUntil: &futureCooldown, HealthMarker: lastErrorMissingThinking,
+	})
+	// 重置后需要重新累计满 3 次，同时模拟数据库里并发写入了 429 计数与冷却。
+	for i := 1; i <= 2; i++ {
+		cleared, streak, err := selector.recordHealthyThinking(ctx, staleCred)
+		if err != nil || cleared || streak != i {
+			t.Fatalf("after reset turn %d = (cleared=%t, streak=%d, err=%v)", i, cleared, streak, err)
+		}
+	}
+	cd429 := time.Now().UTC().Add(45 * time.Second)
+	if err := accounts.UpdateHealth(ctx, cred.ID, cred.Provider, 1, &cd429, lastErrorMissingThinking, false); err != nil {
+		t.Fatal(err)
+	}
+	cleared, streak, err := selector.recordHealthyThinking(ctx, staleCred)
+	if err != nil || !cleared || streak != defaultHealthyThinkingClearThreshold {
+		t.Fatalf("3rd consecutive turn = (cleared=%t, streak=%d, err=%v)", cleared, streak, err)
+	}
+	updated, err := accounts.Get(ctx, cred.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.LastError != "" || updated.FailureCount != 1 || updated.CooldownUntil == nil {
+		t.Fatalf("expected strike cleared while preserving concurrent failure/cooldown, got %#v", updated)
+	}
+
+	// 并发旧租约持有旧的 LastError=missing_thinking 调用 markSuccess 时，不得把已清除的标记写回数据库。
+	if err := accounts.UpdateHealth(ctx, cred.ID, cred.Provider, 0, nil, "", false); err != nil {
+		t.Fatal(err)
+	}
+	selector.ApplyInvalidation(repository.InvalidationEvent{
+		Kind: repository.InvalidationAccountHealthChanged, Provider: cred.Provider, AccountID: cred.ID,
+		HealthMarker: "",
+	})
+	selector.markSuccess(ctx, staleCred, false)
+	afterStale, err := accounts.Get(ctx, cred.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterStale.LastError != "" {
+		t.Fatalf("stale markSuccess resurrected cleared missing_thinking strike: %#v", afterStale)
+	}
+}

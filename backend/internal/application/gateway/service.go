@@ -1109,7 +1109,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 		timing.markCredential(time.Since(started))
 		return result, err
 	}
-	handoffResponse := func(response *provider.Response, lease *accountLease, credential accountdomain.Credential, upstreamStartedAt time.Time, activeTrace *infraegress.Trace, hedgeBranch int) *Result {
+	handoffResponse := func(response *provider.Response, lease *accountLease, credential accountdomain.Credential, upstreamStartedAt time.Time, activeTrace *infraegress.Trace, hedgeBranch int, qualityState handoffQualityState) *Result {
 		accountID := credential.ID
 		var once sync.Once
 		finalize := func(usage Usage, responseID, errorCode string) {
@@ -1178,6 +1178,11 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 					return s.applyOutputSpeedPenalty(stageCtx, record, credential, holdCfg, input.ForcedEgressNodeID != 0)
 				}); err != nil {
 					s.logger.Error("quality_degraded_penalty_failed", "request_id", input.RequestID, "account_id", credential.ID, "error", err)
+				}
+				if err := budget.run("quality_recovery", finalizationHealthBudget, func(stageCtx context.Context) error {
+					return s.reconcileThinkingRecovery(stageCtx, record, credential, usage, qualityState, holdCfg, input.ForcedEgressNodeID != 0)
+				}); err != nil {
+					s.logger.Warn("quality_missing_thinking_clear_failed", "request_id", input.RequestID, "account_id", credential.ID, "error", err)
 				}
 				if supportsStoredResponses && operation == audit.OperationResponses && responseID != "" && successful {
 					err := budget.run("response_ownership", finalizationOwnershipBudget, func(stageCtx context.Context) error {
@@ -1677,6 +1682,7 @@ attemptLoop:
 			}
 			continue
 		}
+		var deliveredQuality handoffQualityState
 		if response.StatusCode >= 200 && response.StatusCode < 300 {
 			s.selector.markSuccess(ctx, credential, lease.QuotaProbe)
 			if qualityHoldEnabled {
@@ -1761,9 +1767,11 @@ attemptLoop:
 					s.logger.Info("quality_degraded_rejected", append([]any{"request_id", input.RequestID, "account_id", credential.ID, "quality_attempt", qualityAccountAttempts, "usage_output_tokens", peekUsage.OutputTokens}, qualityDiagnosticLogAttrs(peekDiag)...)...)
 					break attemptLoop
 				case QualityActionDeliverLast:
+					deliveredQuality = handoffQualityState{peeked: true, degradedDelivered: true}
 					discardFallback(true)
 					s.logger.Info("quality_degraded_deliver_last", append([]any{"request_id", input.RequestID, "account_id", credential.ID, "quality_attempt", qualityAccountAttempts, "usage_output_tokens", peekUsage.OutputTokens}, qualityDiagnosticLogAttrs(peekDiag)...)...)
 				case QualityActionDeliver:
+					deliveredQuality = handoffQualityState{peeked: true, hasReasoningDelta: peekDiag.Signals.HasReasoningDelta}
 					discardFallback(true)
 				}
 				if !commit.KeepBody {
@@ -1789,16 +1797,16 @@ attemptLoop:
 			selected := fallback
 			fallback = nil
 			s.logger.Info("quality_degraded_fallback", append([]any{"request_id", input.RequestID, "account_id", selected.credential.ID, "quality_attempts", qualityAccountAttempts}, qualityDiagnosticLogAttrs(selected.diagnostic)...)...)
-			return handoffResponse(selected.response, selected.lease, selected.credential, selected.upstreamStartedAt, egressTrace, 0), nil
+			return handoffResponse(selected.response, selected.lease, selected.credential, selected.upstreamStartedAt, egressTrace, 0, handoffQualityState{peeked: true, degradedDelivered: true}), nil
 		}
-		return handoffResponse(response, lease, credential, responseStartedAt, egressTrace, 0), nil
+		return handoffResponse(response, lease, credential, responseStartedAt, egressTrace, 0, deliveredQuality), nil
 	}
 	if fallback != nil {
 		if ctx.Err() == nil && holdCfg.OnExhausted == qualityRetryFailOpen {
 			selected := fallback
 			fallback = nil
 			s.logger.Info("quality_degraded_fallback", append([]any{"request_id", input.RequestID, "account_id", selected.credential.ID, "quality_attempts", qualityAccountAttempts}, qualityDiagnosticLogAttrs(selected.diagnostic)...)...)
-			return handoffResponse(selected.response, selected.lease, selected.credential, selected.upstreamStartedAt, egressTrace, 0), nil
+			return handoffResponse(selected.response, selected.lease, selected.credential, selected.upstreamStartedAt, egressTrace, 0, handoffQualityState{peeked: true, degradedDelivered: true}), nil
 		}
 		discardFallback(true)
 	}

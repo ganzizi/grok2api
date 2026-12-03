@@ -2287,6 +2287,50 @@ func (r *AccountRepository) UpdateHealth(ctx context.Context, id uint64, provide
 	return nil
 }
 
+func (r *AccountRepository) ClearMissingThinkingStrike(ctx context.Context, id uint64, provider account.Provider) (bool, int, *time.Time, error) {
+	if id == 0 || !provider.IsValid() {
+		return false, 0, nil, repository.ErrNotFound
+	}
+	var (
+		cleared       bool
+		failureCount  int
+		cooldownUntil *time.Time
+	)
+	if err := r.db.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		result := tx.Model(&accountModel{}).
+			Where("id = ? AND provider = ? AND enabled = ? AND last_error IN ?",
+				id, provider, true, []string{account.LastErrorMissingThinking, account.LastErrorMissingThinkingDisabled}).
+			Update("last_error", "")
+		if result.Error != nil {
+			return mapError(result.Error)
+		}
+		if result.RowsAffected == 0 {
+			return nil
+		}
+		cleared = true
+		var state struct {
+			FailureCount  int
+			CooldownUntil *time.Time
+		}
+		if err := tx.Model(&accountModel{}).Select("failure_count, cooldown_until").Where("id = ? AND provider = ?", id, provider).Take(&state).Error; err != nil {
+			return mapError(err)
+		}
+		failureCount = state.FailureCount
+		cooldownUntil = state.CooldownUntil
+		return nil
+	}); err != nil {
+		return false, 0, nil, err
+	}
+	if !cleared {
+		return false, 0, nil, nil
+	}
+	r.notifyInvalidation(ctx, repository.InvalidationEvent{
+		Kind: repository.InvalidationAccountHealthChanged, Provider: provider, AccountID: id,
+		FailureCount: failureCount, CooldownUntil: cooldownUntil, HealthMarker: "",
+	})
+	return true, failureCount, cooldownUntil, nil
+}
+
 func (r *AccountRepository) TouchLastUsed(ctx context.Context, id uint64, usedAt time.Time) error {
 	if id == 0 || usedAt.IsZero() {
 		return repository.ErrNotFound

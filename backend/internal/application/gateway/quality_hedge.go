@@ -40,7 +40,7 @@ type hedgeResponseParams struct {
 	egressTrace        *infraegress.Trace
 	failureAttempts    *failureAttemptRecorder
 	timing             *generationTiming
-	handoffResponse    func(response *provider.Response, lease *accountLease, credential accountdomain.Credential, upstreamStartedAt time.Time, activeTrace *infraegress.Trace, hedgeBranch int) *Result
+	handoffResponse    func(response *provider.Response, lease *accountLease, credential accountdomain.Credential, upstreamStartedAt time.Time, activeTrace *infraegress.Trace, hedgeBranch int, qualityState handoffQualityState) *Result
 }
 
 type hedgeBranch struct {
@@ -379,7 +379,7 @@ func (s *Service) createHedgedResponse(ctx context.Context, p hedgeResponseParam
 					s.spawnHedgeShadowReaper(inFlight, outcomeCh, p, *p.auditBase)
 				}
 				bindHedgeResponseLifecycle(ctx, outcome.response, outcome.branch.branchCancel)
-				return p.handoffResponse(outcome.response, outcome.branch.lease, outcome.credential, outcome.upstreamStartedAt, outcome.egressTrace, outcome.branch.id), nil
+				return p.handoffResponse(outcome.response, outcome.branch.lease, outcome.credential, outcome.upstreamStartedAt, outcome.egressTrace, outcome.branch.id, handoffQualityState{peeked: true, hasReasoningDelta: outcome.diagnostic.Signals.HasReasoningDelta}), nil
 
 			case hedgeOutcomeTerminalClient:
 				stopHedgeTimer()
@@ -389,7 +389,7 @@ func (s *Service) createHedgedResponse(ctx context.Context, p hedgeResponseParam
 					p.auditBase.ReasoningEffort = outcome.normalizedEffort
 				}
 				bindHedgeResponseLifecycle(ctx, outcome.response, outcome.branch.branchCancel)
-				return p.handoffResponse(outcome.response, outcome.branch.lease, outcome.credential, outcome.upstreamStartedAt, outcome.egressTrace, outcome.branch.id), nil
+				return p.handoffResponse(outcome.response, outcome.branch.lease, outcome.credential, outcome.upstreamStartedAt, outcome.egressTrace, outcome.branch.id, handoffQualityState{}), nil
 
 			case hedgeOutcomeWithhold:
 				s.applyMissingThinkingPenalty(ctx, p.input.RequestID, outcome.credential, p.holdCfg.AccountCooldown, p.holdCfg.AutoDisable)
@@ -402,7 +402,7 @@ func (s *Service) createHedgedResponse(ctx context.Context, p hedgeResponseParam
 					}
 					s.logger.Info("quality_degraded_deliver_last", append([]any{"request_id", p.input.RequestID, "account_id", outcome.credential.ID, "quality_attempt", qualityAccountAttempts, "usage_output_tokens", outcome.usage.OutputTokens}, qualityDiagnosticLogAttrs(outcome.diagnostic)...)...)
 					bindHedgeResponseLifecycle(ctx, outcome.response, outcome.branch.branchCancel)
-					return p.handoffResponse(outcome.response, outcome.branch.lease, outcome.credential, outcome.upstreamStartedAt, outcome.egressTrace, outcome.branch.id), nil
+					return p.handoffResponse(outcome.response, outcome.branch.lease, outcome.credential, outcome.upstreamStartedAt, outcome.egressTrace, outcome.branch.id, handoffQualityState{peeked: true, degradedDelivered: true}), nil
 				}
 				if hasMore && p.holdCfg.OnExhausted == qualityRetryFailOpen {
 					discardFallback(true)
@@ -480,7 +480,7 @@ func (s *Service) createHedgedResponse(ctx context.Context, p hedgeResponseParam
 			fallback = nil
 			s.logger.Info("quality_degraded_fallback", append([]any{"request_id", p.input.RequestID, "account_id", selected.credential.ID, "quality_attempts", qualityAccountAttempts}, qualityDiagnosticLogAttrs(selected.diagnostic)...)...)
 			bindHedgeResponseLifecycle(ctx, selected.response, selected.branchCancel)
-			return p.handoffResponse(selected.response, selected.lease, selected.credential, selected.upstreamStartedAt, selected.egressTrace, selected.branchID), nil
+			return p.handoffResponse(selected.response, selected.lease, selected.credential, selected.upstreamStartedAt, selected.egressTrace, selected.branchID, handoffQualityState{peeked: true, degradedDelivered: true}), nil
 		}
 		discardFallback(true)
 	}

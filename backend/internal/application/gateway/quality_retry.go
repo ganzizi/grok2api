@@ -28,10 +28,11 @@ const (
 	defaultEncryptedBytesPerReasoningToken = 4
 	defaultBurstMinReasoning               = int64(80)
 	// 短窗爆吐检测阈值：用于拦截 2s 内高推理占比爆吐及极短正文虚报大推理账单的降智响应。
-	defaultFakeEncFlushMS            = int64(2000)
-	defaultMissingThinkingCooldown   = 12 * time.Hour
-	lastErrorMissingThinking         = accountdomain.LastErrorMissingThinking
-	lastErrorMissingThinkingDisabled = accountdomain.LastErrorMissingThinkingDisabled
+	defaultFakeEncFlushMS                = int64(2000)
+	defaultMissingThinkingCooldown       = 12 * time.Hour
+	defaultHealthyThinkingClearThreshold = 3
+	lastErrorMissingThinking             = accountdomain.LastErrorMissingThinking
+	lastErrorMissingThinkingDisabled     = accountdomain.LastErrorMissingThinkingDisabled
 	// An empty stream that idles while held is treated as an account-quality
 	// failure: the request can still rotate before any bytes reach the client.
 	qualityIdleAccountCooldown = 15 * time.Minute
@@ -650,16 +651,27 @@ func (s *Service) applyMissingThinkingPenalty(ctx context.Context, requestID str
 	}
 }
 
+type handoffQualityState struct {
+	peeked            bool
+	degradedDelivered bool
+	hasReasoningDelta bool
+}
+
+func classifyOutputSpeedDegraded(record audit.Record, credential accountdomain.Credential, cfg QualityRetryRuntime, forcedEgress bool) (string, float64) {
+	if record.Operation == audit.OperationCompaction || forcedEgress || credential.Provider != accountdomain.ProviderBuild || !record.Streaming || record.FirstTokenMS == nil || record.OutputTokens < cfg.MinOutputTokens || !auditRequestSucceeded(record.StatusCode, record.ErrorCode) {
+		return "", 0
+	}
+	class, tps, _ := audit.ClassifyOutputSpeed(record.OutputTokens, record.ReasoningTokens, *record.FirstTokenMS, record.DurationMS, cfg.SoftTPS, cfg.HardTPS, cfg.MinGenerationMS, cfg.FailClosed)
+	return class, tps
+}
+
 func (s *Service) applyOutputSpeedPenalty(ctx context.Context, record audit.Record, credential accountdomain.Credential, cfg QualityRetryRuntime, forcedEgress bool) error {
 	// Both explicit and TUI compaction are classified in the audit record.
 	// System summaries stay exempt from account quality penalties.
-	if record.Operation == audit.OperationCompaction {
+	if !cfg.Enabled || !cfg.AutoDisable {
 		return nil
 	}
-	if !cfg.Enabled || !cfg.AutoDisable || forcedEgress || credential.Provider != accountdomain.ProviderBuild || !record.Streaming || record.FirstTokenMS == nil || record.OutputTokens < cfg.MinOutputTokens || !auditRequestSucceeded(record.StatusCode, record.ErrorCode) {
-		return nil
-	}
-	class, tps, _ := audit.ClassifyOutputSpeed(record.OutputTokens, record.ReasoningTokens, *record.FirstTokenMS, record.DurationMS, cfg.SoftTPS, cfg.HardTPS, cfg.MinGenerationMS, cfg.FailClosed)
+	class, tps := classifyOutputSpeedDegraded(record, credential, cfg, forcedEgress)
 	if class == "" {
 		return nil
 	}
@@ -667,6 +679,43 @@ func (s *Service) applyOutputSpeedPenalty(ctx context.Context, record audit.Reco
 		return err
 	}
 	s.logger.Info("quality_degraded_disabled", "request_id", record.RequestID, "account_id", credential.ID, "class", class, "output_tps", tps)
+	return nil
+}
+
+// reconcileThinkingRecovery 在完整响应收尾后维护持久缺思考标记的自动恢复计数：
+// 若命中兜底降智交付或速率降智则重置计数；若确认完成一次正常思考且连续达 3 次，则自动清除持久标记。
+func (s *Service) reconcileThinkingRecovery(ctx context.Context, record audit.Record, credential accountdomain.Credential, usage Usage, qualityState handoffQualityState, cfg QualityRetryRuntime, forcedEgress bool) error {
+	if forcedEgress || record.Operation == audit.OperationCompaction {
+		return nil
+	}
+	if credential.Provider != accountdomain.ProviderBuild && credential.Provider != accountdomain.ProviderConsole {
+		return nil
+	}
+	if !auditRequestSucceeded(record.StatusCode, record.ErrorCode) {
+		return nil
+	}
+	if qualityState.degradedDelivered {
+		s.selector.resetHealthyThinkingStreak(credential.ID)
+		return nil
+	}
+	if class, _ := classifyOutputSpeedDegraded(record, credential, cfg, forcedEgress); class != "" {
+		s.selector.resetHealthyThinkingStreak(credential.ID)
+		return nil
+	}
+	hasHealthyThinking := qualityState.hasReasoningDelta
+	if usage.Reported {
+		hasHealthyThinking = usage.ReasoningTokens > 0
+	}
+	if !hasHealthyThinking {
+		return nil
+	}
+	cleared, streak, err := s.selector.recordHealthyThinking(ctx, credential)
+	if err != nil {
+		return err
+	}
+	if cleared {
+		s.logger.Info("quality_missing_thinking_cleared", "request_id", record.RequestID, "account_id", credential.ID, "consecutive_healthy", streak)
+	}
 	return nil
 }
 

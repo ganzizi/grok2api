@@ -153,6 +153,9 @@ type AccountRepository interface {
 	UpdateCredentialRefreshFailure(ctx context.Context, id uint64, failure CredentialRefreshFailure) error
 	UpdateObservedModel(ctx context.Context, id uint64, model string, observedAt time.Time) error
 	UpdateHealth(ctx context.Context, id uint64, provider account.Provider, failureCount int, cooldownUntil *time.Time, lastError string, success bool) error
+	// ClearMissingThinkingStrike 仅在账号仍启用且持有持久缺思考标记时原子清除 last_error，
+	// 不改动 failure_count 与 cooldown_until；若实际清除则返回 cleared=true 及当前健康快照。
+	ClearMissingThinkingStrike(ctx context.Context, id uint64, provider account.Provider) (cleared bool, failureCount int, cooldownUntil *time.Time, err error)
 	// TouchLastUsed persists request activity without changing routing health or
 	// invalidating candidate snapshots.
 	TouchLastUsed(ctx context.Context, id uint64, usedAt time.Time) error

@@ -27,6 +27,7 @@ import (
 	"github.com/chenyme/grok2api/backend/internal/infra/provider/conversation"
 	"github.com/chenyme/grok2api/backend/internal/infra/runtime/memory"
 	neterrorpkg "github.com/chenyme/grok2api/backend/internal/pkg/neterror"
+	"github.com/chenyme/grok2api/backend/internal/repository"
 )
 
 func TestClassifyQualityHold(t *testing.T) {
@@ -2926,4 +2927,107 @@ func TestPeekQualityStreamUsageOmittedResetsPriorChatUsageAndHoldExpiredParity(t
 			})
 		}
 	})
+}
+
+func TestGatewayHealthyThinkingClearsPersistentStrikeAfterThreeTurns(t *testing.T) {
+	ctx := context.Background()
+	healthyStream := sse(
+		`data: {"type":"response.created","response":{"id":"resp-ok","model":"grok-4.7"}}`,
+		`data: {"type":"response.reasoning_summary_text.delta","delta":"valid reasoning"}`,
+		`data: {"type":"response.output_text.delta","delta":"normal answer"}`,
+		`data: {"type":"response.completed","response":{"id":"resp-ok","model":"grok-4.7","usage":{"input_tokens":100,"output_tokens":60,"output_tokens_details":{"reasoning_tokens":40}}}}`,
+	)
+	shortReplyStream := sse(
+		`data: {"type":"response.created","response":{"id":"resp-short","model":"grok-4.7"}}`,
+		`data: {"type":"response.output_text.delta","delta":"好的"}`,
+		`data: {"type":"response.completed","response":{"id":"resp-short","model":"grok-4.7","usage":{"input_tokens":100,"output_tokens":4,"output_tokens_details":{"reasoning_tokens":0}}}}`,
+	)
+	speedBurstStream := sse(
+		`data: {"type":"response.created","response":{"id":"resp-burst","model":"grok-4.7"}}`,
+		`data: {"type":"response.reasoning_summary_text.delta","delta":"burst"}`,
+		`data: {"type":"response.output_text.delta","delta":"burst answer"}`,
+		`data: {"type":"response.completed","response":{"id":"resp-burst","model":"grok-4.7","usage":{"input_tokens":100,"output_tokens":2000,"output_tokens_details":{"reasoning_tokens":0}}}}`,
+	)
+	responses := []scriptedBuildResponse{
+		{status: http.StatusOK, body: healthyStream},
+		{status: http.StatusOK, body: healthyStream},
+		{status: http.StatusOK, body: shortReplyStream},
+		{status: http.StatusOK, body: speedBurstStream},
+		{status: http.StatusOK, body: healthyStream},
+		{status: http.StatusOK, body: healthyStream},
+		{status: http.StatusOK, body: healthyStream},
+	}
+	service, accounts, credentials, key, _ := setupQualityHoldLoopTest(
+		t,
+		[]string{"recover-acct"},
+		map[int][]scriptedBuildResponse{0: responses},
+		QualityRetryRuntime{
+			Enabled: true, MaxAttempts: 2, MinOutputTokens: 8,
+			OnExhausted: qualityRetryFailClosed, HoldTimeout: time.Second, AutoDisable: false,
+			SoftTPS: 500, HardTPS: 1000, MinGenerationMS: 1000, FailClosed: true,
+		},
+	)
+	if err := accounts.UpdateHealth(ctx, credentials[0].ID, credentials[0].Provider, 0, nil, lastErrorMissingThinking, false); err != nil {
+		t.Fatal(err)
+	}
+	service.selector.ApplyInvalidation(repository.InvalidationEvent{
+		Kind: repository.InvalidationAccountHealthChanged, Provider: credentials[0].Provider, AccountID: credentials[0].ID,
+		HealthMarker: lastErrorMissingThinking,
+	})
+
+	runTurn := func(reqID string, usage Usage, triggerSpeedBurst bool) {
+		t.Helper()
+		res, err := service.CreateResponse(ctx, Input{
+			RequestID: reqID, ClientKey: key, PublicModel: "grok-4.7", Streaming: true,
+			Body: []byte(`{"model":"grok-4.7","input":"hi","stream":true}`),
+		})
+		if err != nil {
+			t.Fatalf("%s failed: %v", reqID, err)
+		}
+		if triggerSpeedBurst {
+			if res.MarkFirstToken != nil {
+				res.MarkFirstToken()
+			}
+			time.Sleep(5 * time.Millisecond)
+		} else {
+			// 正常生成窗口 (>1s 或由 reasoningTokens>0 保护不触发 burst)
+			if res.MarkFirstToken != nil {
+				res.MarkFirstToken()
+			}
+			time.Sleep(150 * time.Millisecond)
+		}
+		_, _ = io.ReadAll(res.Body)
+		res.Finalize(usage, reqID, "")
+		_ = res.Body.Close()
+	}
+	assertLastError := func(step, want string) {
+		t.Helper()
+		got, err := accounts.Get(ctx, credentials[0].ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.LastError != want {
+			t.Fatalf("%s: last_error = %q, want %q", step, got.LastError, want)
+		}
+	}
+
+	// 连续 2 次正常思考 + 1 次无思考极短回复：均未达 3 次，保持标记。
+	runTurn("req-rec-1", Usage{Reported: true, InputTokens: 100, OutputTokens: 60, ReasoningTokens: 40}, false)
+	assertLastError("after healthy 1", lastErrorMissingThinking)
+	runTurn("req-rec-2", Usage{Reported: true, InputTokens: 100, OutputTokens: 60, ReasoningTokens: 40}, false)
+	assertLastError("after healthy 2", lastErrorMissingThinking)
+	runTurn("req-rec-short", Usage{Reported: true, InputTokens: 100, OutputTokens: 4, ReasoningTokens: 0}, false)
+	assertLastError("after short no-think", lastErrorMissingThinking)
+
+	// 命中速率降智（即使 AutoDisable=false）应重置连续正常计数。
+	runTurn("req-rec-burst", Usage{Reported: true, InputTokens: 100, OutputTokens: 2000, ReasoningTokens: 0}, true)
+	assertLastError("after speed burst reset", lastErrorMissingThinking)
+
+	// 重置后再来 2 次正常思考仍保持标记，第 3 次自动清除。
+	runTurn("req-rec-3", Usage{Reported: true, InputTokens: 100, OutputTokens: 60, ReasoningTokens: 40}, false)
+	assertLastError("after post-reset healthy 1", lastErrorMissingThinking)
+	runTurn("req-rec-4", Usage{Reported: true, InputTokens: 100, OutputTokens: 60, ReasoningTokens: 40}, false)
+	assertLastError("after post-reset healthy 2", lastErrorMissingThinking)
+	runTurn("req-rec-5", Usage{Reported: true, InputTokens: 100, OutputTokens: 60, ReasoningTokens: 40}, false)
+	assertLastError("after post-reset healthy 3", "")
 }
