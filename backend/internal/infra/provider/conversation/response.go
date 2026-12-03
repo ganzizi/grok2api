@@ -61,7 +61,7 @@ type responseEnvelope struct {
 	Status    string         `json:"status"`
 	CreatedAt int64          `json:"created_at"`
 	Output    []responseItem `json:"output"`
-	Usage     responseUsage  `json:"usage"`
+	Usage     *responseUsage `json:"usage"`
 	Error     any            `json:"error"`
 }
 
@@ -162,7 +162,11 @@ func ConvertResponseJSONWithOptions(body []byte, operation string, options Respo
 }
 
 func parseResponse(value responseEnvelope) parsedResponse {
-	parsed := parsedResponse{ID: value.ID, Model: value.Model, CreatedAt: value.CreatedAt, Usage: value.Usage, Status: value.Status}
+	var usage responseUsage
+	if value.Usage != nil {
+		usage = *value.Usage
+	}
+	parsed := parsedResponse{ID: value.ID, Model: value.Model, CreatedAt: value.CreatedAt, Usage: usage, Status: value.Status}
 	if parsed.CreatedAt == 0 {
 		parsed.CreatedAt = time.Now().Unix()
 	}

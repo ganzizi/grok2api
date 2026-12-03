@@ -1429,3 +1429,87 @@ func assertAnthropicThinkingUsageEventPlacement(t *testing.T, stream []byte, wan
 		t.Fatalf("missing Anthropic usage events: message_start=%t message_delta=%t", seenStart, seenDelta)
 	}
 }
+
+func TestConvertResponseStreamMarksOmittedUsageOnlyWhenUpstreamOmitsUsage(t *testing.T) {
+	withoutUsage := strings.Join([]string{
+		`event: response.created`,
+		`data: {"type":"response.created","response":{"id":"resp_no_usage","model":"grok-4.7"}}`, "",
+		`event: response.output_item.done`,
+		`data: {"type":"response.output_item.done","item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read_file","arguments":"{}"}}`, "",
+		`event: response.completed`,
+		`data: {"type":"response.completed","response":{"id":"resp_no_usage","model":"grok-4.7","status":"completed"}}`, "", "",
+	}, "\n")
+	createdOnlyUsage := strings.Join([]string{
+		`event: response.created`,
+		`data: {"type":"response.created","response":{"id":"resp_init_usage","model":"grok-4.7","usage":{"input_tokens":100}}}`, "",
+		`event: response.output_item.done`,
+		`data: {"type":"response.output_item.done","item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read_file","arguments":"{}"}}`, "",
+		`event: response.completed`,
+		`data: {"type":"response.completed","response":{"id":"resp_init_usage","model":"grok-4.7","status":"completed"}}`, "", "",
+	}, "\n")
+	withZeroUsage := strings.Join([]string{
+		`event: response.created`,
+		`data: {"type":"response.created","response":{"id":"resp_zero_usage","model":"grok-4.7"}}`, "",
+		`event: response.output_item.done`,
+		`data: {"type":"response.output_item.done","item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read_file","arguments":"{}"}}`, "",
+		`event: response.completed`,
+		`data: {"type":"response.completed","response":{"id":"resp_zero_usage","model":"grok-4.7","status":"completed","usage":{"input_tokens":100,"output_tokens":20,"output_tokens_details":{"reasoning_tokens":0}}}}`, "", "",
+	}, "\n")
+
+	for _, op := range []string{OperationChat, OperationMessages} {
+		convertedNoUsage, err := io.ReadAll(ConvertResponseStreamWithOptions(io.NopCloser(strings.NewReader(withoutUsage)), op, ResponseOptions{}))
+		if err != nil {
+			t.Fatalf("%s without usage: %v", op, err)
+		}
+		if !strings.Contains(string(convertedNoUsage), ": grok2api-usage-omitted\n\n") {
+			t.Fatalf("%s expected usage-omitted marker when upstream omitted usage:\n%s", op, string(convertedNoUsage))
+		}
+
+		convertedCreatedOnly, err := io.ReadAll(ConvertResponseStreamWithOptions(io.NopCloser(strings.NewReader(createdOnlyUsage)), op, ResponseOptions{}))
+		if err != nil {
+			t.Fatalf("%s created-only usage: %v", op, err)
+		}
+		if !strings.Contains(string(convertedCreatedOnly), ": grok2api-usage-omitted\n\n") {
+			t.Fatalf("%s expected usage-omitted marker when terminal event omitted usage:\n%s", op, string(convertedCreatedOnly))
+		}
+
+		convertedZeroUsage, err := io.ReadAll(ConvertResponseStreamWithOptions(io.NopCloser(strings.NewReader(withZeroUsage)), op, ResponseOptions{}))
+		if err != nil {
+			t.Fatalf("%s with zero usage: %v", op, err)
+		}
+		if strings.Contains(string(convertedZeroUsage), ": grok2api-usage-omitted") {
+			t.Fatalf("%s must not emit usage-omitted marker when terminal event reported usage:\n%s", op, string(convertedZeroUsage))
+		}
+	}
+}
+
+func TestConvertResponseStreamTerminalZeroReasoningOverridesPriorPartialUsage(t *testing.T) {
+	stream := strings.Join([]string{
+		`event: response.created`,
+		`data: {"type":"response.created","response":{"id":"resp_override","model":"grok-4.7","usage":{"input_tokens":120,"output_tokens":30,"output_tokens_details":{"reasoning_tokens":12}}}}`, "",
+		`event: response.in_progress`,
+		`data: {"type":"response.in_progress","response":{"usage":{"input_tokens_details":{"cached_tokens":80}}}}`, "",
+		`event: response.output_item.done`,
+		`data: {"type":"response.output_item.done","item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read_file","arguments":"{}"}}`, "",
+		`event: response.completed`,
+		`data: {"type":"response.completed","response":{"id":"resp_override","model":"grok-4.7","status":"completed","usage":{"input_tokens":120,"output_tokens":180,"output_tokens_details":{"reasoning_tokens":0}}}}`, "", "",
+	}, "\n")
+
+	chatOut, err := io.ReadAll(ConvertResponseStreamWithOptions(io.NopCloser(strings.NewReader(stream)), OperationChat, ResponseOptions{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	chatText := string(chatOut)
+	if !strings.Contains(chatText, `"reasoning_tokens":0`) || !strings.Contains(chatText, `"completion_tokens":180`) || !strings.Contains(chatText, `"cached_tokens":80`) {
+		t.Fatalf("chat terminal usage did not override reasoning_tokens to 0 while keeping cached_tokens:\n%s", chatText)
+	}
+
+	msgOut, err := io.ReadAll(ConvertResponseStreamWithOptions(io.NopCloser(strings.NewReader(stream)), OperationMessages, ResponseOptions{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgText := string(msgOut)
+	if !strings.Contains(msgText, `"thinking_tokens":0`) || !strings.Contains(msgText, `"output_tokens":180`) || !strings.Contains(msgText, `"cache_read_input_tokens":80`) {
+		t.Fatalf("anthropic terminal usage did not override thinking_tokens to 0 while keeping cache_read_input_tokens:\n%s", msgText)
+	}
+}

@@ -1102,3 +1102,98 @@ func TestHedgeShadowPeekErrorAndHTTPFailureAggregateIntoWinnerAudit(t *testing.T
 		t.Fatalf("missing expected shadow attempts: gotPeekErr=%t gotHTTP429=%t attempts=%#v", gotPeekErr, gotHTTP429, detail.Attempts)
 	}
 }
+
+func TestHedgeQualityDegradedFastPureToolCallLosesToHealthyBranch(t *testing.T) {
+	ctx := context.Background()
+	degradedFastTool := sse(
+		`data: {"type":"response.created","response":{"id":"resp-hedge-deg-tool","model":"grok-4.7"}}`,
+		`data: {"type":"response.output_item.added","item":{"id":"ct_1","type":"custom_tool_call","call_id":"call_degraded_fast","name":"exec","input":""}}`,
+		`data: {"type":"response.custom_tool_call_input.delta","delta":"git diff --cached --name-status -- pom.xml"}`,
+		`data: {"type":"response.completed","response":{"id":"resp-hedge-deg-tool","model":"grok-4.7","usage":{"input_tokens":98679,"output_tokens":127,"output_tokens_details":{"reasoning_tokens":0}}}}`,
+	)
+	healthySlowTool := sse(
+		`data: {"type":"response.created","response":{"id":"resp-hedge-good-tool","model":"grok-4.7"}}`,
+		`data: {"type":"response.reasoning_summary_text.delta","delta":"Checking staged diff once before proceeding."}`,
+		`data: {"type":"response.output_item.added","item":{"id":"ct_2","type":"custom_tool_call","call_id":"call_healthy","name":"exec","input":""}}`,
+		`data: {"type":"response.custom_tool_call_input.delta","delta":"git status -sb"}`,
+		`data: {"type":"response.completed","response":{"id":"resp-hedge-good-tool","model":"grok-4.7","usage":{"input_tokens":112423,"output_tokens":160,"output_tokens_details":{"reasoning_tokens":90}}}}`,
+	)
+
+	service, accounts, audits, creds, key, _ := setupHedgeGatewayTest(
+		t,
+		[]hedgeTestAccountSpec{{name: "hedge-tool-bad"}, {name: "hedge-tool-good"}},
+		QualityRetryRuntime{
+			Enabled: true, MaxAttempts: 2, MinOutputTokens: 8,
+			HoldTimeout: 500 * time.Millisecond, OnExhausted: qualityRetryFailClosed,
+			AutoDisable: true, HedgeEnabled: true, HedgeDelay: 20 * time.Millisecond, HedgeMaxConcurrent: 2,
+		},
+		map[int]func(context.Context, provider.ResponseResourceRequest) (*provider.Response, error){
+			0: func(_ context.Context, _ provider.ResponseResourceRequest) (*provider.Response, error) {
+				return &provider.Response{
+					StatusCode: http.StatusOK, Status: "200 OK", Header: make(http.Header),
+					UpstreamURL: "https://build.example/v1/responses",
+					Body:        io.NopCloser(strings.NewReader(degradedFastTool)),
+				}, nil
+			},
+			1: func(bctx context.Context, _ provider.ResponseResourceRequest) (*provider.Response, error) {
+				select {
+				case <-time.After(40 * time.Millisecond):
+					return &provider.Response{
+						StatusCode: http.StatusOK, Status: "200 OK", Header: make(http.Header),
+						UpstreamURL: "https://build.example/v1/responses",
+						Body:        io.NopCloser(strings.NewReader(healthySlowTool)),
+					}, nil
+				case <-bctx.Done():
+					return nil, bctx.Err()
+				}
+			},
+		},
+	)
+
+	res, err := service.CreateResponse(ctx, Input{
+		RequestID: "req-hedge-degraded-tool", ClientKey: key, PublicModel: "grok-4.7", Streaming: true,
+		Body: []byte(`{"model":"grok-4.7","input":"continue","stream":true,"reasoning":{"effort":"high"},"tools":[{"type":"custom","name":"exec"}]}`),
+	})
+	if err != nil {
+		t.Fatalf("expected hedge to deliver healthy tool call, err=%v", err)
+	}
+	bodyBytes, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Finalize(Usage{Reported: true, InputTokens: 112423, OutputTokens: 160, ReasoningTokens: 90}, "resp-hedge-good-tool", "")
+	_ = res.Body.Close()
+	service.WaitShadowQualityProbes()
+
+	delivered := string(bodyBytes)
+	if !strings.Contains(delivered, "call_healthy") || strings.Contains(delivered, "call_degraded_fast") {
+		t.Fatalf("expected healthy branch tool call, got body=%s", delivered)
+	}
+	badAccount, err := accounts.Get(ctx, creds[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if badAccount.Enabled || badAccount.LastError != lastErrorMissingThinkingDisabled {
+		t.Fatalf("degraded fast pure-tool hedge branch must be disabled, got %#v", badAccount)
+	}
+	logs, _, err := audits.List(ctx, 0, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var winnerID uint64
+	for _, row := range logs {
+		if row.ErrorCode == "" && row.AccountID != nil && *row.AccountID == creds[1].ID {
+			winnerID = row.ID
+		}
+	}
+	if winnerID == 0 {
+		t.Fatalf("expected winner audit for account 2, logs=%#v", logs)
+	}
+	detail, err := audits.Get(ctx, winnerID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(detail.Attempts) == 0 || detail.Attempts[0].TransportError != "quality_degraded: missing_thinking_tool_call" {
+		t.Fatalf("expected missing_thinking_tool_call attempt on winner audit, got %#v", detail.Attempts)
+	}
+}

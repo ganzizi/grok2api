@@ -28,7 +28,7 @@ const (
 	defaultEncryptedBytesPerReasoningToken = 4
 	defaultBurstMinReasoning               = int64(80)
 	// 短窗爆吐检测阈值：用于拦截 2s 内高推理占比爆吐及极短正文虚报大推理账单的降智响应。
-	defaultFakeEncFlushMS = int64(2000)
+	defaultFakeEncFlushMS            = int64(2000)
 	defaultMissingThinkingCooldown   = 12 * time.Hour
 	lastErrorMissingThinking         = accountdomain.LastErrorMissingThinking
 	lastErrorMissingThinkingDisabled = accountdomain.LastErrorMissingThinkingDisabled
@@ -78,18 +78,19 @@ type QualityStreamSignals struct {
 	// ReasoningStarted is an empty reasoning item or the Chat SSE stub
 	// `: grok2api-reasoning-start`. That is not proof of thinking: 降智
 	// still emits the stub, then dumps visible tokens with usage 0.
-	ReasoningStarted bool  `json:"reasoning_started"`
-	HasToolCall      bool  `json:"has_tool_call"`
-	VisibleTokens    int64 `json:"visible_tokens"`
-	ReasoningTokens  int64 `json:"reasoning_tokens"`
-	OutputTokens     int64 `json:"output_tokens"`
-	EncryptedBytes   int   `json:"encrypted_bytes"`
-	EncryptedFloor   int64 `json:"encrypted_floor"`
-	UsageReported    bool  `json:"usage_reported"`
-	FirstVisible     bool  `json:"first_visible"`
-	VisibleFlushMS   int64 `json:"visible_flush_ms"`
-	Terminal         bool  `json:"terminal"`
-	HoldExpired      bool  `json:"hold_expired"`
+	ReasoningStarted      bool  `json:"reasoning_started"`
+	HasToolCall           bool  `json:"has_tool_call"`
+	VisibleTokens         int64 `json:"visible_tokens"`
+	ReasoningTokens       int64 `json:"reasoning_tokens"`
+	OutputTokens          int64 `json:"output_tokens"`
+	EncryptedBytes        int   `json:"encrypted_bytes"`
+	EncryptedFloor        int64 `json:"encrypted_floor"`
+	UsageReported         bool  `json:"usage_reported"`
+	TerminalUsageReported bool  `json:"terminal_usage_reported,omitempty"`
+	FirstVisible          bool  `json:"first_visible"`
+	VisibleFlushMS        int64 `json:"visible_flush_ms"`
+	Terminal              bool  `json:"terminal"`
+	HoldExpired           bool  `json:"hold_expired"`
 }
 
 // QualityWithholdReason 标识流式质量闸门扣留响应的具体规则分支，用于日志与诊断定位。
@@ -102,6 +103,7 @@ const (
 	QualityWithholdPlaintextRatioBurst   QualityWithholdReason = "plaintext_ratio_burst"
 	QualityWithholdMissingThinkingStream QualityWithholdReason = "missing_thinking_stream"
 	QualityWithholdMissingThinkingTerm   QualityWithholdReason = "missing_thinking_terminal"
+	QualityWithholdMissingThinkingTool   QualityWithholdReason = "missing_thinking_tool_call"
 	QualityWithholdMissingThinkingExpire QualityWithholdReason = "missing_thinking_hold_expired"
 )
 
@@ -240,9 +242,42 @@ func ClassifyQualityHold(sig QualityStreamSignals, minOutput int64) QualityVerdi
 	return verdict
 }
 
-// ClassifyQualityHoldWithReason 执行「无思考明文即降智、纯工具与极短回复放行」规则并返回具体原因：
+func qualityMeetsEncryptedFloor(sig QualityStreamSignals) bool {
+	if sig.EncryptedBytes <= 0 {
+		return false
+	}
+	floor := sig.EncryptedFloor
+	if floor <= 0 {
+		floor = encryptedThinkingFloor(0, 0, sig.ReasoningTokens)
+	}
+	return int64(sig.EncryptedBytes) >= floor
+}
+
+// qualityToolCallHasReasoningEvidence 判断无思考明文的客户端工具调用是否具备有效推理证据：
+// 终态实报 usage 时以 reasoning_tokens > 0 为准（防止假密文搭配 0 推理漏放）；
+// 未实报终态 usage 时允许以正推理 token 或达标长度思考密文兜底；
+// 未终态但超时核验时统一仅以达标长度思考密文兜底（三协议语义一致，且不采信未终态确认的中间计数）；
+// 非终态且未超时一律返回 false（外层继续等待）。
+func qualityToolCallHasReasoningEvidence(sig QualityStreamSignals) bool {
+	if sig.Terminal {
+		if sig.ReasoningTokens > 0 {
+			return true
+		}
+		if sig.TerminalUsageReported {
+			return false
+		}
+		return qualityMeetsEncryptedFloor(sig)
+	}
+	if sig.HoldExpired {
+		return qualityMeetsEncryptedFloor(sig)
+	}
+	return false
+}
+
+// ClassifyQualityHoldWithReason 执行「无思考明文即降智、纯工具核验推理证据、极短回复放行」规则并返回具体原因：
 //  1. 收到思考明文（HasReasoningDelta）：仅保留 2s 内高推理占比爆吐拦截，其余立即放行；
-//  2. 无思考明文时，纯客户端工具调用（或未超时前仅带极短前缀的工具调用）放行；
+//  2. 无思考明文时，纯客户端工具调用（或仅带极短前缀的工具调用）等待终态或超时后核验推理证据，
+//     无有效推理证据按 missing_thinking_tool_call / missing_thinking_hold_expired 扣留；
 //  3. 无思考明文且极短正文却虚报大推理账单（reasoning_tokens >= 80）直接扣留；
 //  4. 无思考明文且可见正文达到 minOutput（不再认可纯密文 encrypted_content）直接扣留；
 //  5. 复用 holdTimeout：超时仍无思考明文（含 0 输出静默、空占位或纯密文）直接扣留；
@@ -257,8 +292,21 @@ func ClassifyQualityHoldWithReason(sig QualityStreamSignals, minOutput int64) (Q
 		}
 		return QualityDeliver, QualityWithholdNone
 	}
-	if sig.HasToolCall && (sig.VisibleTokens == 0 || (sig.VisibleTokens < minOutput && !sig.HoldExpired)) {
-		return QualityDeliver, QualityWithholdNone
+	if sig.HasToolCall && sig.VisibleTokens < minOutput {
+		hasEvidence := qualityToolCallHasReasoningEvidence(sig)
+		if sig.Terminal {
+			if hasEvidence {
+				return QualityDeliver, QualityWithholdNone
+			}
+			return QualityWithhold, QualityWithholdMissingThinkingTool
+		}
+		if sig.HoldExpired {
+			if hasEvidence {
+				return QualityDeliver, QualityWithholdNone
+			}
+			return QualityWithhold, QualityWithholdMissingThinkingExpire
+		}
+		return QualityWait, QualityWithholdNone
 	}
 	output := sig.VisibleTokens
 	if output <= 0 && sig.Terminal && !sig.HasToolCall {

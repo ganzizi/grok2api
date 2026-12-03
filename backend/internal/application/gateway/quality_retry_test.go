@@ -52,9 +52,20 @@ func TestClassifyQualityHold(t *testing.T) {
 		{name: "hold expired unfinished short without plaintext withholds", sig: QualityStreamSignals{VisibleTokens: 8, HoldExpired: true}, want: QualityWithhold},
 		{name: "hold expired empty without plaintext withholds", sig: QualityStreamSignals{HoldExpired: true}, want: QualityWithhold},
 		{name: "hold expired zero tokens without plaintext withholds", sig: QualityStreamSignals{VisibleTokens: 0, OutputTokens: 0, HoldExpired: true}, want: QualityWithhold},
-		{name: "pure tool call midstream delivers", sig: QualityStreamSignals{HasToolCall: true, VisibleTokens: 0}, want: QualityDeliver},
-		{name: "pure tool call terminal with output tokens delivers", sig: QualityStreamSignals{HasToolCall: true, VisibleTokens: 0, OutputTokens: 120, Terminal: true}, want: QualityDeliver},
-		{name: "short preamble with tool call before timeout delivers", sig: QualityStreamSignals{HasToolCall: true, VisibleTokens: 8}, want: QualityDeliver},
+		{name: "pure tool call midstream without reasoning waits", sig: QualityStreamSignals{HasToolCall: true, VisibleTokens: 0}, want: QualityWait},
+		{name: "pure tool call midstream with encrypted floor still waits for terminal usage", sig: QualityStreamSignals{HasToolCall: true, VisibleTokens: 0, EncryptedBytes: 2048}, want: QualityWait},
+		{name: "pure tool call terminal without reasoning withholds", sig: QualityStreamSignals{HasToolCall: true, VisibleTokens: 0, OutputTokens: 120, UsageReported: true, Terminal: true}, want: QualityWithhold},
+		{name: "pure tool call terminal with reasoning tokens delivers", sig: QualityStreamSignals{HasToolCall: true, VisibleTokens: 0, OutputTokens: 120, ReasoningTokens: 30, UsageReported: true, Terminal: true}, want: QualityDeliver},
+		{name: "pure tool call terminal with encrypted floor and no usage delivers", sig: QualityStreamSignals{HasToolCall: true, VisibleTokens: 0, EncryptedBytes: 2048, Terminal: true}, want: QualityDeliver},
+		{name: "pure tool call terminal with fake ciphertext and zero terminal reasoning usage withholds", sig: QualityStreamSignals{HasToolCall: true, VisibleTokens: 0, OutputTokens: 180, ReasoningTokens: 0, EncryptedBytes: 4000, UsageReported: true, TerminalUsageReported: true, Terminal: true}, want: QualityWithhold},
+		{name: "pure tool call terminal with initial non-terminal usage and valid ciphertext delivers", sig: QualityStreamSignals{HasToolCall: true, VisibleTokens: 0, OutputTokens: 0, ReasoningTokens: 0, EncryptedBytes: 2048, UsageReported: true, TerminalUsageReported: false, Terminal: true}, want: QualityDeliver},
+		{name: "pure tool call hold expired with encrypted floor delivers", sig: QualityStreamSignals{HasToolCall: true, VisibleTokens: 0, EncryptedBytes: 2048, HoldExpired: true}, want: QualityDeliver},
+		{name: "pure tool call hold expired without reasoning withholds", sig: QualityStreamSignals{HasToolCall: true, VisibleTokens: 0, HoldExpired: true}, want: QualityWithhold},
+		{name: "short preamble with tool call midstream waits", sig: QualityStreamSignals{HasToolCall: true, VisibleTokens: 8}, want: QualityWait},
+		{name: "short preamble with tool call and reasoning tokens terminal delivers", sig: QualityStreamSignals{HasToolCall: true, VisibleTokens: 8, ReasoningTokens: 60, UsageReported: true, Terminal: true}, want: QualityDeliver},
+		{name: "short preamble with tool call without reasoning terminal withholds", sig: QualityStreamSignals{HasToolCall: true, VisibleTokens: 8, ReasoningTokens: 0, UsageReported: true, Terminal: true}, want: QualityWithhold},
+		{name: "short preamble with tool call hold expired with encrypted floor delivers", sig: QualityStreamSignals{HasToolCall: true, VisibleTokens: 8, EncryptedBytes: 2048, HoldExpired: true}, want: QualityDeliver},
+		{name: "short preamble with tool call hold expired without reasoning withholds", sig: QualityStreamSignals{HasToolCall: true, VisibleTokens: 8, HoldExpired: true}, want: QualityWithhold},
 		{name: "long visible text with tool call and no plaintext withholds", sig: QualityStreamSignals{HasToolCall: true, VisibleTokens: 40}, want: QualityWithhold},
 	}
 	for _, test := range tests {
@@ -1238,35 +1249,61 @@ func TestPeekQualityStreamTerminalSemanticOutputIsNotEmpty(t *testing.T) {
 		wantVerdict QualityVerdict
 	}{
 		{
-			name:     "responses aggregate function call",
+			name:     "responses aggregate function call without reasoning",
 			protocol: qualityProtocolResponses,
 			stream: sse(
 				`data: {"type":"response.completed","response":{"id":"resp_1","output":[{"type":"function_call","call_id":"call_1","name":"read_file","arguments":"{}"}]}}`,
 			),
-			wantVerdict: QualityDeliver,
+			wantVerdict: QualityWithhold,
 		},
 		{
-			name:     "responses streamed function call",
+			name:     "responses streamed function call without reasoning",
 			protocol: qualityProtocolResponses,
 			stream: sse(
 				`data: {"type":"response.output_item.added","item":{"type":"function_call","call_id":"call_1","name":"read_file","arguments":""}}`,
 				`data: {"type":"response.completed","response":{"id":"resp_1","output":[]}}`,
 			),
-			wantVerdict: QualityDeliver,
+			wantVerdict: QualityWithhold,
 		},
 		{
-			name:     "chat tool call",
-			protocol: qualityProtocolChat,
+			name:     "responses aggregate function call with reasoning tokens",
+			protocol: qualityProtocolResponses,
 			stream: sse(
-				`data: {"choices":[{"delta":{"tool_calls":[{"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`,
+				`data: {"type":"response.completed","response":{"id":"resp_1","output":[{"type":"function_call","call_id":"call_1","name":"read_file","arguments":"{}"}],"usage":{"output_tokens":60,"output_tokens_details":{"reasoning_tokens":25}}}}`,
 			),
 			wantVerdict: QualityDeliver,
 		},
 		{
-			name:     "anthropic tool use",
+			name:     "chat tool call without reasoning",
+			protocol: qualityProtocolChat,
+			stream: sse(
+				`data: {"choices":[{"delta":{"tool_calls":[{"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`,
+			),
+			wantVerdict: QualityWithhold,
+		},
+		{
+			name:     "chat tool call with reasoning tokens",
+			protocol: qualityProtocolChat,
+			stream: sse(
+				`data: {"choices":[{"delta":{"tool_calls":[{"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"completion_tokens":60,"completion_tokens_details":{"reasoning_tokens":25}}}`,
+			),
+			wantVerdict: QualityDeliver,
+		},
+		{
+			name:     "anthropic tool use without reasoning",
 			protocol: qualityProtocolAnthropic,
 			stream: sse(
 				`data: {"type":"content_block_start","content_block":{"type":"tool_use","id":"tool_1","name":"read_file","input":{}}}`,
+				`data: {"type":"message_stop"}`,
+			),
+			wantVerdict: QualityWithhold,
+		},
+		{
+			name:     "anthropic tool use with thinking tokens",
+			protocol: qualityProtocolAnthropic,
+			stream: sse(
+				`data: {"type":"content_block_start","content_block":{"type":"tool_use","id":"tool_1","name":"read_file","input":{}}}`,
+				`data: {"type":"message_delta","usage":{"output_tokens":60,"output_tokens_details":{"thinking_tokens":25}}}`,
 				`data: {"type":"message_stop"}`,
 			),
 			wantVerdict: QualityDeliver,
@@ -2171,6 +2208,55 @@ func TestClassifyQualityHoldWithReason(t *testing.T) {
 			minOutput: 8, want: QualityDeliver, wantReason: QualityWithholdNone,
 		},
 		{
+			name: "pure tool call terminal without reasoning reports missing_thinking_tool_call",
+			sig: QualityStreamSignals{
+				HasToolCall: true, VisibleTokens: 0, OutputTokens: 157, ReasoningTokens: 0, UsageReported: true, Terminal: true,
+			},
+			minOutput: 8, want: QualityWithhold, wantReason: QualityWithholdMissingThinkingTool,
+		},
+		{
+			name: "pure tool call fake ciphertext with zero reasoning usage reports missing_thinking_tool_call",
+			sig: QualityStreamSignals{
+				HasToolCall: true, VisibleTokens: 0, OutputTokens: 180, ReasoningTokens: 0, EncryptedBytes: 4000, UsageReported: true, TerminalUsageReported: true, Terminal: true,
+			},
+			minOutput: 8, want: QualityWithhold, wantReason: QualityWithholdMissingThinkingTool,
+		},
+		{
+			name: "pure tool call initial non-terminal usage with valid ciphertext delivers with empty reason",
+			sig: QualityStreamSignals{
+				HasToolCall: true, VisibleTokens: 0, EncryptedBytes: 2048, UsageReported: true, TerminalUsageReported: false, Terminal: true,
+			},
+			minOutput: 8, want: QualityDeliver, wantReason: QualityWithholdNone,
+		},
+		{
+			name: "pure tool call hold expired without reasoning reports missing_thinking_hold_expired",
+			sig: QualityStreamSignals{
+				HasToolCall: true, VisibleTokens: 0, HoldExpired: true,
+			},
+			minOutput: 8, want: QualityWithhold, wantReason: QualityWithholdMissingThinkingExpire,
+		},
+		{
+			name: "pure tool call hold expired with encrypted floor delivers with empty reason",
+			sig: QualityStreamSignals{
+				HasToolCall: true, VisibleTokens: 0, EncryptedBytes: 2048, HoldExpired: true,
+			},
+			minOutput: 8, want: QualityDeliver, wantReason: QualityWithholdNone,
+		},
+		{
+			name: "short preamble tool call hold expired with encrypted floor delivers with empty reason",
+			sig: QualityStreamSignals{
+				HasToolCall: true, VisibleTokens: 4, EncryptedBytes: 2048, HoldExpired: true,
+			},
+			minOutput: 8, want: QualityDeliver, wantReason: QualityWithholdNone,
+		},
+		{
+			name: "short preamble tool call hold expired without reasoning reports missing_thinking_hold_expired",
+			sig: QualityStreamSignals{
+				HasToolCall: true, VisibleTokens: 4, HoldExpired: true,
+			},
+			minOutput: 8, want: QualityWithhold, wantReason: QualityWithholdMissingThinkingExpire,
+		},
+		{
 			name: "short terminal reply without heavy reasoning delivers with empty reason",
 			sig: QualityStreamSignals{
 				VisibleTokens: 2, OutputTokens: 20, ReasoningTokens: 15, EncryptedBytes: 300, Terminal: true,
@@ -2413,4 +2499,431 @@ func TestSerialQualityPeekErrorAggregatesIntoWinnerAudit(t *testing.T) {
 	if attempt.HedgeBranch != 0 || attempt.Stage != attemptStageQualityPeekError || attempt.AccountID == nil || *attempt.AccountID != creds[0].ID {
 		t.Fatalf("serial peekErr attempt mismatch: %#v", attempt)
 	}
+}
+
+func TestPeekQualityStreamDegradedPureToolCallsAcrossProtocols(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		protocol   string
+		stream     string
+		want       QualityVerdict
+		wantReason QualityWithholdReason
+	}{
+		{
+			name:     "responses custom_tool_call zero reasoning withholds",
+			protocol: qualityProtocolResponses,
+			stream: sse(
+				`data: {"type":"response.created","response":{"id":"resp_deg","model":"grok-4.7"}}`,
+				`data: {"type":"response.output_item.added","item":{"id":"ct_1","type":"custom_tool_call","call_id":"call_1","name":"exec","input":""}}`,
+				`data: {"type":"response.custom_tool_call_input.delta","delta":"git diff --cached --name-status -- pom.xml"}`,
+				`data: {"type":"response.completed","response":{"id":"resp_deg","model":"grok-4.7","usage":{"input_tokens":111838,"output_tokens":157,"output_tokens_details":{"reasoning_tokens":0}}}}`,
+			),
+			want:       QualityWithhold,
+			wantReason: QualityWithholdMissingThinkingTool,
+		},
+		{
+			name:     "responses function_call fake ciphertext with zero reasoning withholds",
+			protocol: qualityProtocolResponses,
+			stream: sse(
+				`data: {"type":"response.created","response":{"id":"resp_fake","model":"grok-4.7"}}`,
+				`data: {"type":"response.output_item.done","item":{"id":"rs_1","type":"reasoning","encrypted_content":"`+strings.Repeat("E", 2048)+`"}}`,
+				`data: {"type":"response.output_item.added","item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read_file","arguments":""}}`,
+				`data: {"type":"response.function_call_arguments.delta","delta":"{\"path\":\"README.md\"}"}`,
+				`data: {"type":"response.completed","response":{"id":"resp_fake","model":"grok-4.7","usage":{"output_tokens":180,"output_tokens_details":{"reasoning_tokens":0}}}}`,
+			),
+			want:       QualityWithhold,
+			wantReason: QualityWithholdMissingThinkingTool,
+		},
+		{
+			name:     "chat pure tool_calls zero reasoning withholds",
+			protocol: qualityProtocolChat,
+			stream: sse(
+				`data: {"id":"chatcmpl_1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"exec","arguments":"{\"cmd\":\"git status\"}"}}]},"finish_reason":null}]}`,
+				`data: {"id":"chatcmpl_1","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1000,"completion_tokens":127,"completion_tokens_details":{"reasoning_tokens":0}}}`,
+				`data: [DONE]`,
+			),
+			want:       QualityWithhold,
+			wantReason: QualityWithholdMissingThinkingTool,
+		},
+		{
+			name:     "chat pure tool_calls with reasoning tokens delivers",
+			protocol: qualityProtocolChat,
+			stream: sse(
+				`data: {"id":"chatcmpl_2","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"exec","arguments":"{\"cmd\":\"git status\"}"}}]},"finish_reason":null}]}`,
+				`data: {"id":"chatcmpl_2","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1000,"completion_tokens":127,"completion_tokens_details":{"reasoning_tokens":45}}}`,
+				`data: [DONE]`,
+			),
+			want:       QualityDeliver,
+			wantReason: QualityWithholdNone,
+		},
+		{
+			name:     "anthropic tool_use zero thinking withholds",
+			protocol: qualityProtocolAnthropic,
+			stream: sse(
+				`data: {"type":"content_block_start","content_block":{"type":"tool_use","id":"tool_1","name":"exec","input":{}}}`,
+				`data: {"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{\"cmd\":\"git status\"}"}}`,
+				`data: {"type":"message_delta","usage":{"output_tokens":127,"output_tokens_details":{"thinking_tokens":0}}}`,
+				`data: {"type":"message_stop"}`,
+			),
+			want:       QualityWithhold,
+			wantReason: QualityWithholdMissingThinkingTool,
+		},
+		{
+			name:     "anthropic tool_use with thinking tokens delivers",
+			protocol: qualityProtocolAnthropic,
+			stream: sse(
+				`data: {"type":"content_block_start","content_block":{"type":"tool_use","id":"tool_1","name":"exec","input":{}}}`,
+				`data: {"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{\"cmd\":\"git status\"}"}}`,
+				`data: {"type":"message_delta","usage":{"output_tokens":127,"output_tokens_details":{"thinking_tokens":45}}}`,
+				`data: {"type":"message_stop"}`,
+			),
+			want:       QualityDeliver,
+			wantReason: QualityWithholdNone,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			replay, verdict, _, _, diag, err := peekQualityStreamWithDiagnostic(
+				context.Background(), io.NopCloser(strings.NewReader(tt.stream)), tt.protocol,
+				QualityRetryRuntime{MinOutputTokens: 8, HoldTimeout: time.Second},
+			)
+			if err != nil {
+				t.Fatalf("unexpected peek error: %v", err)
+			}
+			_ = replay.Close()
+			if verdict != tt.want || diag.Reason != tt.wantReason || !diag.Signals.HasToolCall {
+				t.Fatalf("got verdict=%s reason=%q diag=%#v, want verdict=%s reason=%q", verdict, diag.Reason, diag, tt.want, tt.wantReason)
+			}
+		})
+	}
+
+	t.Run("responses pure tool call waits midstream until completed", func(t *testing.T) {
+		t.Parallel()
+		reader, writer := io.Pipe()
+		type peekRes struct {
+			verdict QualityVerdict
+			diag    QualityPeekDiagnostic
+			err     error
+		}
+		done := make(chan peekRes, 1)
+		go func() {
+			replay, verdict, _, _, diag, err := peekQualityStreamWithDiagnostic(
+				context.Background(), reader, qualityProtocolResponses,
+				QualityRetryRuntime{MinOutputTokens: 8, HoldTimeout: time.Second},
+			)
+			if replay != nil {
+				_ = replay.Close()
+			}
+			done <- peekRes{verdict: verdict, diag: diag, err: err}
+		}()
+
+		_, _ = io.WriteString(writer, sse(
+			`data: {"type":"response.created","response":{"id":"resp_mid","model":"grok-4.7"}}`,
+			`data: {"type":"response.output_item.added","item":{"id":"ct_1","type":"custom_tool_call","call_id":"call_1","name":"exec","input":""}}`,
+			`data: {"type":"response.custom_tool_call_input.delta","delta":"git status"}`,
+		))
+		select {
+		case res := <-done:
+			_ = writer.Close()
+			t.Fatalf("pure tool call without plaintext decided midstream prematurely: %+v", res)
+		case <-time.After(60 * time.Millisecond):
+		}
+
+		_, _ = io.WriteString(writer, sse(
+			`data: {"type":"response.completed","response":{"id":"resp_mid","model":"grok-4.7","usage":{"output_tokens":127,"output_tokens_details":{"reasoning_tokens":0}}}}`,
+		))
+		_ = writer.Close()
+
+		res := <-done
+		if res.err != nil || res.verdict != QualityWithhold || res.diag.Reason != QualityWithholdMissingThinkingTool {
+			t.Fatalf("expected withhold missing_thinking_tool_call after completed, got %+v", res)
+		}
+	})
+}
+
+func TestAttemptLoopQualityDegradedPureToolCallRotatesToHealthyAccount(t *testing.T) {
+	ctx := context.Background()
+	degradedToolCall := sse(
+		`data: {"type":"response.created","response":{"id":"resp-deg-tool","model":"grok-4.7"}}`,
+		`data: {"type":"response.output_item.added","item":{"id":"ct_1","type":"custom_tool_call","call_id":"call_bad","name":"exec","input":""}}`,
+		`data: {"type":"response.custom_tool_call_input.delta","delta":"git diff --cached --name-status -- pom.xml"}`,
+		`data: {"type":"response.completed","response":{"id":"resp-deg-tool","model":"grok-4.7","usage":{"input_tokens":111838,"output_tokens":157,"output_tokens_details":{"reasoning_tokens":0}}}}`,
+	)
+	healthyToolCall := sse(
+		`data: {"type":"response.created","response":{"id":"resp-good-tool","model":"grok-4.7"}}`,
+		`data: {"type":"response.reasoning_summary_text.delta","delta":"Reviewing staged pom.xml changes before committing."}`,
+		`data: {"type":"response.output_item.added","item":{"id":"ct_2","type":"custom_tool_call","call_id":"call_good","name":"exec","input":""}}`,
+		`data: {"type":"response.custom_tool_call_input.delta","delta":"git commit -m sync"}`,
+		`data: {"type":"response.completed","response":{"id":"resp-good-tool","model":"grok-4.7","usage":{"input_tokens":111838,"output_tokens":160,"output_tokens_details":{"reasoning_tokens":80}}}}`,
+	)
+	service, accounts, credentials, key, _ := setupQualityHoldLoopTest(
+		t,
+		[]string{"tool-bad", "tool-good"},
+		map[int][]scriptedBuildResponse{
+			0: {{status: http.StatusOK, body: degradedToolCall}},
+			1: {{status: http.StatusOK, body: healthyToolCall}},
+		},
+		QualityRetryRuntime{
+			Enabled: true, MaxAttempts: 2, MinOutputTokens: 8,
+			OnExhausted: qualityRetryFailClosed, HoldTimeout: time.Second, AutoDisable: true,
+		},
+	)
+
+	result, err := service.CreateResponse(ctx, Input{
+		RequestID: "req-tool-quality-rotate", ClientKey: key, PublicModel: "grok-4.7", Streaming: true,
+		Body: []byte(`{"model":"grok-4.7","input":"continue","stream":true,"reasoning":{"effort":"high"},"tools":[{"type":"custom","name":"exec"}]}`),
+	})
+	if err != nil {
+		t.Fatalf("expected healthy 2nd account delivery, err=%v", err)
+	}
+	bodyBytes, err := io.ReadAll(result.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result.Finalize(Usage{Reported: true, InputTokens: 111838, OutputTokens: 160, ReasoningTokens: 80}, "resp-good-tool", "")
+	_ = result.Body.Close()
+
+	delivered := string(bodyBytes)
+	if !strings.Contains(delivered, "call_good") || strings.Contains(delivered, "call_bad") {
+		t.Fatalf("expected healthy account tool call, got body=%s", delivered)
+	}
+
+	badAccount, err := accounts.Get(ctx, credentials[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if badAccount.Enabled || badAccount.LastError != lastErrorMissingThinkingDisabled {
+		t.Fatalf("degraded pure-tool account must be disabled, got %#v", badAccount)
+	}
+
+	auditRepo := service.audits.(*relational.AuditRepository)
+	logs, _, err := auditRepo.List(ctx, 0, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var winnerID uint64
+	for _, row := range logs {
+		if row.ErrorCode == "" && row.AccountID != nil && *row.AccountID == credentials[1].ID {
+			winnerID = row.ID
+		}
+	}
+	if winnerID == 0 {
+		t.Fatalf("expected winner audit for account 2, logs=%#v", logs)
+	}
+	detail, err := auditRepo.Get(ctx, winnerID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detail.AttemptCount != 1 || len(detail.Attempts) != 1 {
+		t.Fatalf("expected 1 quality_hold attempt on winner audit, got %#v", detail.Attempts)
+	}
+	attempt := detail.Attempts[0]
+	if attempt.Stage != "quality_hold" || attempt.TransportError != "quality_degraded: missing_thinking_tool_call" {
+		t.Fatalf("unexpected degraded tool-call attempt: %#v", attempt)
+	}
+	var parsed QualityPeekDiagnostic
+	if err := json.Unmarshal(attempt.ResponseBody, &parsed); err != nil {
+		t.Fatalf("diagnostic JSON invalid: %v", err)
+	}
+	if parsed.Reason != QualityWithholdMissingThinkingTool || !parsed.Signals.HasToolCall || parsed.Signals.ReasoningTokens != 0 {
+		t.Fatalf("unexpected diagnostic payload: %#v", parsed)
+	}
+}
+
+func TestPeekQualityStreamConvertedPureToolCallUsagePresence(t *testing.T) {
+	t.Parallel()
+	cipher := strings.Repeat("E", 2048)
+	buildUpstream := func(createdUsageJSON, inProgressUsageJSON string, withCipher bool, withPreamble bool, completedUsageJSON string) string {
+		var events []string
+		created := `data: {"type":"response.created","response":{"id":"resp_conv","model":"grok-4.7"`
+		if createdUsageJSON != "" {
+			created += `,"usage":` + createdUsageJSON
+		}
+		created += `}}`
+		events = append(events, created)
+		if inProgressUsageJSON != "" {
+			events = append(events, `data: {"type":"response.in_progress","response":{"usage":`+inProgressUsageJSON+`}}`)
+		}
+		if withCipher {
+			events = append(events, `data: {"type":"response.output_item.done","item":{"id":"rs_1","type":"reasoning","encrypted_content":"`+cipher+`"}}`)
+		}
+		if withPreamble {
+			events = append(events, `data: {"type":"response.output_text.delta","delta":"先查一下"}`)
+		}
+		events = append(events,
+			`data: {"type":"response.output_item.added","item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read_file","arguments":""}}`,
+			`data: {"type":"response.function_call_arguments.delta","delta":"{\"path\":\"README.md\"}"}`,
+			`data: {"type":"response.output_item.done","item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read_file","arguments":"{\"path\":\"README.md\"}"}}`,
+		)
+		completed := `data: {"type":"response.completed","response":{"id":"resp_conv","model":"grok-4.7","status":"completed","output":[]`
+		if completedUsageJSON != "" {
+			completed += `,"usage":` + completedUsageJSON
+		}
+		completed += `}}`
+		events = append(events, completed)
+		return sse(events...)
+	}
+
+	cases := []struct {
+		name                      string
+		createdUsageJSON          string
+		inProgressUsageJSON       string
+		withCipher                bool
+		withPreamble              bool
+		completedUsageJSON        string
+		wantTerminalUsageReported bool
+		wantVerdict               QualityVerdict
+		wantReason                QualityWithholdReason
+	}{
+		{
+			name:                      "ciphertext pure tool call without upstream usage delivers",
+			withCipher:                true,
+			wantTerminalUsageReported: false, wantVerdict: QualityDeliver, wantReason: QualityWithholdNone,
+		},
+		{
+			name:       "ciphertext short preamble tool call without upstream usage delivers",
+			withCipher: true, withPreamble: true,
+			wantTerminalUsageReported: false, wantVerdict: QualityDeliver, wantReason: QualityWithholdNone,
+		},
+		{
+			name:             "created initial usage plus ciphertext without terminal usage delivers",
+			createdUsageJSON: `{"input_tokens":100}`, withCipher: true,
+			wantTerminalUsageReported: false, wantVerdict: QualityDeliver, wantReason: QualityWithholdNone,
+		},
+		{
+			name:                      "created reasoning usage plus in_progress partial usage without terminal usage delivers",
+			createdUsageJSON:          `{"input_tokens":120,"output_tokens":30,"output_tokens_details":{"reasoning_tokens":12}}`,
+			inProgressUsageJSON:       `{"input_tokens_details":{"cached_tokens":80}}`,
+			withCipher:                false,
+			wantTerminalUsageReported: false, wantVerdict: QualityDeliver, wantReason: QualityWithholdNone,
+		},
+		{
+			name:             "created initial usage without ciphertext and without terminal usage withholds",
+			createdUsageJSON: `{"input_tokens":100}`, withCipher: false,
+			wantTerminalUsageReported: false, wantVerdict: QualityWithhold, wantReason: QualityWithholdMissingThinkingTool,
+		},
+		{
+			name:             "ciphertext pure tool call with explicit zero terminal reasoning usage withholds",
+			createdUsageJSON: `{"input_tokens":100}`, withCipher: true,
+			completedUsageJSON:        `{"input_tokens":1000,"output_tokens":180,"output_tokens_details":{"reasoning_tokens":0}}`,
+			wantTerminalUsageReported: true, wantVerdict: QualityWithhold, wantReason: QualityWithholdMissingThinkingTool,
+		},
+		{
+			name:                      "ciphertext pure tool call with positive terminal reasoning usage delivers",
+			withCipher:                true,
+			completedUsageJSON:        `{"input_tokens":1000,"output_tokens":180,"output_tokens_details":{"reasoning_tokens":30}}`,
+			wantTerminalUsageReported: true, wantVerdict: QualityDeliver, wantReason: QualityWithholdNone,
+		},
+		{
+			name:                      "created reasoning usage overridden by explicit zero terminal reasoning usage withholds",
+			createdUsageJSON:          `{"input_tokens":120,"output_tokens":30,"output_tokens_details":{"reasoning_tokens":12}}`,
+			withCipher:                false,
+			completedUsageJSON:        `{"input_tokens":120,"output_tokens":180,"output_tokens_details":{"reasoning_tokens":0}}`,
+			wantTerminalUsageReported: true, wantVerdict: QualityWithhold, wantReason: QualityWithholdMissingThinkingTool,
+		},
+		{
+			name:                      "no ciphertext pure tool call without upstream usage withholds",
+			withCipher:                false,
+			wantTerminalUsageReported: false, wantVerdict: QualityWithhold, wantReason: QualityWithholdMissingThinkingTool,
+		},
+	}
+	protocols := []struct {
+		name     string
+		protocol string
+		op       string
+	}{
+		{name: "responses", protocol: qualityProtocolResponses, op: conversation.OperationResponses},
+		{name: "chat", protocol: qualityProtocolChat, op: conversation.OperationChat},
+		{name: "anthropic", protocol: qualityProtocolAnthropic, op: conversation.OperationMessages},
+	}
+	cfg := QualityRetryRuntime{MinOutputTokens: 8, HoldTimeout: time.Second}
+	for _, tc := range cases {
+		for _, proto := range protocols {
+			t.Run(tc.name+"/"+proto.name, func(t *testing.T) {
+				t.Parallel()
+				upstream := buildUpstream(tc.createdUsageJSON, tc.inProgressUsageJSON, tc.withCipher, tc.withPreamble, tc.completedUsageJSON)
+				body := io.ReadCloser(io.NopCloser(strings.NewReader(upstream)))
+				if proto.op != conversation.OperationResponses {
+					body = conversation.ConvertResponseStreamWithOptions(body, proto.op, conversation.ResponseOptions{})
+				}
+				replay, verdict, _, _, diag, err := peekQualityStreamWithDiagnostic(context.Background(), body, proto.protocol, cfg)
+				if err != nil {
+					t.Fatalf("unexpected peek error: %v", err)
+				}
+				_ = replay.Close()
+				if verdict != tc.wantVerdict || diag.Reason != tc.wantReason || diag.Signals.TerminalUsageReported != tc.wantTerminalUsageReported || !diag.Signals.HasToolCall {
+					t.Fatalf("got verdict=%s reason=%q terminal_usage_reported=%t diag=%#v, want verdict=%s reason=%q terminal_usage_reported=%t",
+						verdict, diag.Reason, diag.Signals.TerminalUsageReported, diag, tc.wantVerdict, tc.wantReason, tc.wantTerminalUsageReported)
+				}
+			})
+		}
+	}
+}
+
+func TestPeekQualityStreamUsageOmittedResetsPriorChatUsageAndHoldExpiredParity(t *testing.T) {
+	t.Parallel()
+	cfg := QualityRetryRuntime{MinOutputTokens: 8, HoldTimeout: time.Second}
+
+	t.Run("usage-omitted resets prior chat terminal usage flag", func(t *testing.T) {
+		t.Parallel()
+		stream := sse(
+			`data: {"id":"chatcmpl_pre","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{}"}}]}}],"usage":{"prompt_tokens":100,"completion_tokens":0,"completion_tokens_details":{"reasoning_tokens":0}}}`,
+			`: grok2api-reasoning-evidence 2048`,
+			`: grok2api-usage-omitted`,
+			`data: {"id":"chatcmpl_pre","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`,
+			`data: [DONE]`,
+		)
+		replay, verdict, _, _, diag, err := peekQualityStreamWithDiagnostic(context.Background(), io.NopCloser(strings.NewReader(stream)), qualityProtocolChat, cfg)
+		if err != nil {
+			t.Fatalf("unexpected peek error: %v", err)
+		}
+		_ = replay.Close()
+		if verdict != QualityDeliver || diag.Reason != QualityWithholdNone || diag.Signals.TerminalUsageReported {
+			t.Fatalf("got verdict=%s reason=%q diag=%#v, want deliver with terminal_usage_reported=false", verdict, diag.Reason, diag)
+		}
+	})
+
+	t.Run("hold expired without ciphertext ignores unconfirmed in_progress reasoning tokens across protocols", func(t *testing.T) {
+		t.Parallel()
+		protocols := []struct {
+			name     string
+			protocol string
+			op       string
+		}{
+			{name: "responses", protocol: qualityProtocolResponses, op: conversation.OperationResponses},
+			{name: "chat", protocol: qualityProtocolChat, op: conversation.OperationChat},
+			{name: "anthropic", protocol: qualityProtocolAnthropic, op: conversation.OperationMessages},
+		}
+		for _, proto := range protocols {
+			t.Run(proto.name, func(t *testing.T) {
+				t.Parallel()
+				r, w := io.Pipe()
+				go func() {
+					_, _ = io.WriteString(w, sse(
+						`data: {"type":"response.created","response":{"id":"resp_hold","model":"grok-4.7"}}`,
+						`data: {"type":"response.in_progress","response":{"usage":{"input_tokens":100,"output_tokens":12,"output_tokens_details":{"reasoning_tokens":12}}}}`,
+						`data: {"type":"response.output_item.added","item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read_file","arguments":""}}`,
+						`data: {"type":"response.function_call_arguments.delta","delta":"{\"path\":\"a\"}"}`,
+					))
+					time.Sleep(150 * time.Millisecond)
+					_ = w.Close()
+				}()
+				body := io.ReadCloser(r)
+				if proto.op != conversation.OperationResponses {
+					body = conversation.ConvertResponseStreamWithOptions(r, proto.op, conversation.ResponseOptions{})
+				}
+				replay, verdict, _, _, diag, err := peekQualityStreamWithDiagnostic(context.Background(), body, proto.protocol, QualityRetryRuntime{MinOutputTokens: 8, HoldTimeout: 40 * time.Millisecond})
+				if err != nil {
+					t.Fatalf("unexpected peek error: %v", err)
+				}
+				_ = replay.Close()
+				if verdict != QualityWithhold || diag.Reason != QualityWithholdMissingThinkingExpire {
+					t.Fatalf("got verdict=%s reason=%q diag=%#v, want withhold missing_thinking_hold_expired", verdict, diag.Reason, diag)
+				}
+			})
+		}
+	})
 }

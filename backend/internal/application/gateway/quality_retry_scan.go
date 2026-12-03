@@ -20,6 +20,7 @@ const (
 	qualityProtocolAnthropic           = "anthropic"
 	qualityReasoningSSEComment         = ": grok2api-reasoning-start"
 	qualityReasoningEvidenceSSEComment = ": grok2api-reasoning-evidence"
+	qualityUsageOmittedSSEComment      = ": grok2api-usage-omitted"
 	qualityHoldMaxBufferBytes          = 4 << 20
 )
 
@@ -39,6 +40,8 @@ type qualityScanState struct {
 	minEncryptedBytes               int
 	encryptedBytesPerReasoningToken int
 	usage                           Usage
+	usageOmitted                    bool
+	terminalUsageReported           bool
 	responseID                      string
 	terminal                        bool
 	holdExpired                     bool
@@ -158,20 +161,21 @@ func (s *qualityScanState) signals() QualityStreamSignals {
 		flushMS = time.Since(s.firstVisibleAt).Milliseconds()
 	}
 	return QualityStreamSignals{
-		HasThinking:       hasThinking,
-		HasReasoningDelta: s.hasThinking,
-		ReasoningStarted:  s.reasoningStarted || hasThinking,
-		HasToolCall:       s.hasToolCall,
-		VisibleTokens:     visible,
-		ReasoningTokens:   reasoningTokens,
-		OutputTokens:      output,
-		EncryptedBytes:    s.encryptedBytes,
-		EncryptedFloor:    floor,
-		UsageReported:     s.usage.Reported,
-		FirstVisible:      firstVisible,
-		VisibleFlushMS:    flushMS,
-		Terminal:          s.terminal,
-		HoldExpired:       s.holdExpired,
+		HasThinking:           hasThinking,
+		HasReasoningDelta:     s.hasThinking,
+		ReasoningStarted:      s.reasoningStarted || hasThinking,
+		HasToolCall:           s.hasToolCall,
+		VisibleTokens:         visible,
+		ReasoningTokens:       reasoningTokens,
+		OutputTokens:          output,
+		EncryptedBytes:        s.encryptedBytes,
+		EncryptedFloor:        floor,
+		UsageReported:         s.usage.Reported,
+		TerminalUsageReported: s.terminalUsageReported,
+		FirstVisible:          firstVisible,
+		VisibleFlushMS:        flushMS,
+		Terminal:              s.terminal,
+		HoldExpired:           s.holdExpired,
 	}
 }
 
@@ -209,6 +213,12 @@ func ObserveQualityChunk(state *qualityScanState, chunk []byte) {
 			if count, err := strconv.Atoi(value); err == nil && count > state.encryptedBytes {
 				state.encryptedBytes = count
 			}
+			continue
+		}
+		if bytes.Equal(line, []byte(qualityUsageOmittedSSEComment)) {
+			// 协议转换器会为 Chat/Anthropic 补出零值 usage；该内部注释标记上游终态并未实报 usage。
+			state.usageOmitted = true
+			state.terminalUsageReported = false
 			continue
 		}
 		if !bytes.HasPrefix(line, []byte("data:")) {
@@ -265,7 +275,12 @@ func observeQualityChat(state *qualityScanState, payload []byte) {
 		state.responseID = event.ID
 	}
 	if event.Usage != nil {
-		state.usage.Reported = true
+		if !state.usageOmitted {
+			state.usage.Reported = true
+			state.terminalUsageReported = true
+		} else if event.Usage.PromptTokens > 0 || event.Usage.CompletionTokens > 0 || event.Usage.TotalTokens > 0 || event.Usage.CompletionTokensDetails.ReasoningTokens > 0 {
+			state.usage.Reported = true
+		}
 		state.usage.InputTokens = event.Usage.PromptTokens
 		state.usage.OutputTokens = event.Usage.CompletionTokens
 		state.usage.ReasoningTokens = event.Usage.CompletionTokensDetails.ReasoningTokens
@@ -341,9 +356,11 @@ func observeQualityResponses(state *qualityScanState, payload []byte) {
 	if json.Unmarshal(payload, &event) != nil {
 		return
 	}
+	isTerminalEvent := false
 	switch event.Type {
 	case "response.completed", "response.incomplete", "response.failed":
 		state.terminal = true
+		isTerminalEvent = true
 	case "response.reasoning_text.delta", "response.reasoning_summary_text.delta":
 		if strings.TrimSpace(event.Delta) != "" {
 			state.hasThinking = true
@@ -370,13 +387,33 @@ func observeQualityResponses(state *qualityScanState, payload []byte) {
 		}
 		if event.Response.Usage != nil {
 			state.usage.Reported = true
-			state.usage.InputTokens = event.Response.Usage.InputTokens
-			state.usage.OutputTokens = event.Response.Usage.OutputTokens
-			state.usage.ReasoningTokens = event.Response.Usage.OutputTokensDetails.ReasoningTokens
-			state.usage.TotalTokens = event.Response.Usage.TotalTokens
-			state.usage.ResponseModel = event.Response.Model
-			state.outputTokens = event.Response.Usage.OutputTokens
-			state.reasoningTokens = event.Response.Usage.OutputTokensDetails.ReasoningTokens
+			if event.Response.Model != "" {
+				state.usage.ResponseModel = event.Response.Model
+			}
+			if isTerminalEvent {
+				state.terminalUsageReported = true
+				state.usage.InputTokens = event.Response.Usage.InputTokens
+				state.usage.OutputTokens = event.Response.Usage.OutputTokens
+				state.usage.ReasoningTokens = event.Response.Usage.OutputTokensDetails.ReasoningTokens
+				state.usage.TotalTokens = event.Response.Usage.TotalTokens
+				state.outputTokens = event.Response.Usage.OutputTokens
+				state.reasoningTokens = event.Response.Usage.OutputTokensDetails.ReasoningTokens
+			} else {
+				if event.Response.Usage.InputTokens > 0 {
+					state.usage.InputTokens = event.Response.Usage.InputTokens
+				}
+				if event.Response.Usage.OutputTokens > 0 {
+					state.usage.OutputTokens = event.Response.Usage.OutputTokens
+					state.outputTokens = event.Response.Usage.OutputTokens
+				}
+				if event.Response.Usage.OutputTokensDetails.ReasoningTokens > 0 {
+					state.usage.ReasoningTokens = event.Response.Usage.OutputTokensDetails.ReasoningTokens
+					state.reasoningTokens = event.Response.Usage.OutputTokensDetails.ReasoningTokens
+				}
+				if event.Response.Usage.TotalTokens > 0 {
+					state.usage.TotalTokens = event.Response.Usage.TotalTokens
+				}
+			}
 		}
 		aggregateRunes := 0
 		for _, item := range event.Response.Output {
@@ -454,6 +491,7 @@ func observeQualityAnthropic(state *qualityScanState, payload []byte) {
 			Signature   string `json:"signature"`
 		} `json:"delta"`
 		Usage *struct {
+			InputTokens         int64 `json:"input_tokens"`
 			OutputTokens        int64 `json:"output_tokens"`
 			OutputTokensDetails struct {
 				ThinkingTokens int64 `json:"thinking_tokens"`
@@ -505,7 +543,13 @@ func observeQualityAnthropic(state *qualityScanState, payload []byte) {
 		}
 	}
 	if event.Usage != nil {
-		state.usage.Reported = true
+		if !state.usageOmitted {
+			state.usage.Reported = true
+			state.terminalUsageReported = true
+		} else if event.Usage.InputTokens > 0 || event.Usage.OutputTokens > 0 || event.Usage.OutputTokensDetails.ThinkingTokens > 0 {
+			state.usage.Reported = true
+		}
+		state.usage.InputTokens = event.Usage.InputTokens
 		state.usage.OutputTokens = event.Usage.OutputTokens
 		state.usage.ReasoningTokens = event.Usage.OutputTokensDetails.ThinkingTokens
 		state.outputTokens = event.Usage.OutputTokens
@@ -614,10 +658,12 @@ func finishQualityPeek(held *bytes.Buffer, pump *qualityReadPump, state *quality
 		Signals:         signals,
 	}
 	if !signals.HasThinking && signals.ReasoningTokens <= 0 && signals.OutputTokens <= 0 && signals.VisibleTokens <= 0 {
-		if state.semanticOutput {
+		if !state.semanticOutput {
+			return newPrefixReplay(held, pump), QualityWait, state.usage, state.responseID, diag, errQualityEmptyStream
+		}
+		if !signals.HasToolCall {
 			return newPrefixReplay(held, pump), QualityDeliver, state.usage, state.responseID, diag, nil
 		}
-		return newPrefixReplay(held, pump), QualityWait, state.usage, state.responseID, diag, errQualityEmptyStream
 	}
 	verdict, reason := ClassifyQualityHoldWithReason(signals, cfg.MinOutputTokens)
 	diag.Reason = reason
