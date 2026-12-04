@@ -51,6 +51,7 @@ const (
 	buildControlTimeout     = 30 * time.Second
 	buildGrok45Model        = "grok-4.5"
 	buildGrok46Model        = "grok-4.6"
+	buildGrok47Model        = "grok-4.7"
 )
 
 // Adapter implements the Grok Build CLI Responses, model, Billing, and OAuth protocols.
@@ -823,6 +824,15 @@ func (a *Adapter) NormalizeAccountModelCapabilities(models []string, billing *ac
 		}
 		seen[model] = struct{}{}
 		result = append(result, model)
+	}
+	if credential.Provider == account.ProviderBuild {
+		// The official sparse catalog currently lists 4.7 but omits 4.6 even
+		// though the Responses endpoint still serves it. Keep 4.6 discoverable
+		// for the fork's configured route.
+		if _, has47 := seen[buildGrok47Model]; has47 && !hasGrok46 {
+			seen[buildGrok46Model] = struct{}{}
+			result = append(result, buildGrok46Model)
+		}
 	}
 	if credential.Provider == account.ProviderBuild && hasGrok46 {
 		if _, exists := seen[buildGrok45Model]; !exists {

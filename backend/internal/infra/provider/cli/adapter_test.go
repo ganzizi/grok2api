@@ -889,6 +889,20 @@ func TestNormalizeAccountModelCapabilitiesKeepsGrok45ForBuildGrok46(t *testing.T
 	}
 }
 
+func TestNormalizeAccountModelCapabilitiesAddsGrok46ForSparseBuildCatalog(t *testing.T) {
+	adapter := &Adapter{}
+	build := account.Credential{Provider: account.ProviderBuild}
+	got := adapter.NormalizeAccountModelCapabilities([]string{buildGrok47Model}, nil, build)
+	if len(got) != 2 || got[0] != buildGrok47Model || got[1] != buildGrok46Model {
+		t.Fatalf("sparse Build catalog = %#v", got)
+	}
+	web := account.Credential{Provider: account.ProviderWeb}
+	got = adapter.NormalizeAccountModelCapabilities([]string{buildGrok47Model}, nil, web)
+	if len(got) != 1 || got[0] != buildGrok47Model {
+		t.Fatalf("Build 4.6 compatibility leaked to Web: %#v", got)
+	}
+}
+
 func TestGrokSessionIDFollowsConversationIdentity(t *testing.T) {
 	explicit := "019f6b02-5bae-7cf3-b26e-73e85c861749"
 	if value, err := grokSessionID(explicit); err != nil || value != explicit {
