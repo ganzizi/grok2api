@@ -2210,6 +2210,29 @@ func TestClassifyQualityHoldWithReason(t *testing.T) {
 			minOutput: 8, want: QualityDeliver, wantReason: QualityWithholdNone,
 		},
 		{
+			name: "completed tool-call agent turn without reasoning delivers",
+			sig: QualityStreamSignals{
+				HasToolCall: true, OutputTokens: 627, ZeroReasoningFinal: true,
+				Completed: true, Terminal: true, UsageReported: true,
+			},
+			minOutput: 8, want: QualityDeliver, wantReason: QualityWithholdNone,
+		},
+		{
+			name: "incomplete tool-call agent turn keeps missing thinking tool call",
+			sig: QualityStreamSignals{
+				HasToolCall: true, OutputTokens: 627, ZeroReasoningFinal: true, Terminal: true,
+			},
+			minOutput: 8, want: QualityWithhold, wantReason: QualityWithholdMissingThinkingTool,
+		},
+		{
+			name: "tool-call agent turn with encrypted reasoning keeps strong signal",
+			sig: QualityStreamSignals{
+				HasToolCall: true, OutputTokens: 627, ZeroReasoningFinal: true, Completed: true, Terminal: true,
+				EncryptedBytes: 100, EncryptedFloor: 256,
+			},
+			minOutput: 8, want: QualityWithhold, wantReason: QualityWithholdMissingThinkingTool,
+		},
+		{
 			name: "tool-result final answer waits for terminal instead of withholding at min output",
 			sig: QualityStreamSignals{
 				VisibleTokens: 12, ZeroReasoningFinal: true, FirstVisible: true, VisibleFlushMS: 20,

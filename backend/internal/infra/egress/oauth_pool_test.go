@@ -258,6 +258,50 @@ func TestOAuthPoolRetriesReplayRequestBody(t *testing.T) {
 	}
 }
 
+func TestOAuthPoolFallsBackToDirectWhenProxyFails(t *testing.T) {
+	cipher := testPoolCipher(t)
+	repo := &memoryOAuthRepo{records: []domain.BuildOAuthProxy{{
+		ID: 1, Name: "us", EncryptedProxyURL: mustEncrypt(t, cipher, "socks5h://us:token@127.0.0.1:2260"), Enabled: true,
+	}}}
+	var seen []string
+	var bodies []string
+	pool := NewOAuthPool(repo, cipher)
+	pool.newClient = func(proxyURL string, _ time.Duration) (*http.Client, error) {
+		seen = append(seen, proxyURL)
+		return &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			payload, err := io.ReadAll(request.Body)
+			if err != nil {
+				return nil, err
+			}
+			bodies = append(bodies, string(payload))
+			return nil, errors.New("socks connect: general SOCKS server failure")
+		})}, nil
+	}
+	pool.SetFallback(roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		payload, err := io.ReadAll(request.Body)
+		if err != nil {
+			return nil, err
+		}
+		bodies = append(bodies, string(payload))
+		return &http.Response{StatusCode: 200, Body: http.NoBody, Header: make(http.Header)}, nil
+	}))
+	request, err := http.NewRequest(http.MethodPost, "https://auth.x.ai/oauth2/token", io.NopCloser(strings.NewReader("grant_type=refresh_token")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := pool.RoundTrip(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if len(seen) != 1 || seen[0] == "" {
+		t.Fatalf("proxy clients = %#v, want one proxy attempt", seen)
+	}
+	if len(bodies) != 2 || bodies[0] != "grant_type=refresh_token" || bodies[1] != "grant_type=refresh_token" {
+		t.Fatalf("replayed bodies = %#v", bodies)
+	}
+}
+
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {

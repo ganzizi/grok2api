@@ -21,7 +21,7 @@ import (
 const (
 	oauthProxyCooldown = 30 * time.Second
 	oauthSnapshotTTL   = time.Second
-	oauthDialTimeout   = 30 * time.Second
+	oauthDialTimeout   = 8 * time.Second
 )
 
 type oauthCandidate struct {
@@ -40,6 +40,7 @@ type OAuthPool struct {
 	loaded     bool
 	cooldown   map[uint64]time.Time
 	rr         atomic.Uint64
+	fallback   http.RoundTripper
 }
 
 func NewOAuthPool(storage repository.BuildOAuthProxyRepository, cipher *security.Cipher) *OAuthPool {
@@ -50,6 +51,11 @@ func NewOAuthPool(storage repository.BuildOAuthProxyRepository, cipher *security
 		newClient:  newBuildClient,
 		cooldown:   map[uint64]time.Time{},
 	}
+}
+
+// SetFallback injects the direct transport used when every OAuth proxy fails.
+func (p *OAuthPool) SetFallback(fallback http.RoundTripper) {
+	p.fallback = fallback
 }
 
 func (p *OAuthPool) Enabled() bool {
@@ -124,7 +130,20 @@ func (p *OAuthPool) RoundTrip(request *http.Request) (*http.Response, error) {
 	if lastErr == nil {
 		lastErr = errors.New("Build OAuth 代理全部不可用")
 	}
-	return nil, lastErr
+	if p.fallback == nil {
+		return nil, lastErr
+	}
+	// auth.x.ai is also reachable directly. Keep token refresh alive when the
+	// OAuth proxy pool is down instead of failing every account refresh.
+	attempt, cloneErr := cloneOAuthRequest(request)
+	if cloneErr != nil {
+		return nil, errors.Join(lastErr, cloneErr)
+	}
+	response, fallbackErr := p.fallback.RoundTrip(attempt)
+	if fallbackErr != nil {
+		return nil, errors.Join(lastErr, fallbackErr)
+	}
+	return response, nil
 }
 
 func (p *OAuthPool) candidates(ctx context.Context, now time.Time) ([]oauthCandidate, error) {

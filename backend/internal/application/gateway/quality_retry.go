@@ -310,12 +310,11 @@ func ClassifyQualityHoldWithReason(sig QualityStreamSignals, minOutput int64) (Q
 		}
 		return QualityDeliver, QualityWithholdNone
 	}
-	if qualityZeroReasoningFinalCandidate(sig) {
-		// A tool-result final answer legitimately may not think. Wait for the
-		// stream to finish instead of withholding at minOutput, then deliver a
-		// completed visible message. Encrypted or claimed reasoning still goes
-		// through the strong degraded-dump rules below.
-		if qualityZeroReasoningFinalComplete(sig) {
+	if qualityZeroReasoningAgentTurn(sig) {
+		// Agent continuations may legitimately skip thinking and either answer
+		// or call another tool. Wait for a completed turn; encrypted or claimed
+		// reasoning still goes through the strong degraded-dump rules below.
+		if (sig.HasToolCall && sig.Completed) || (!sig.HasToolCall && qualityZeroReasoningFinalComplete(sig)) {
 			return QualityDeliver, QualityWithholdNone
 		}
 		if !sig.Terminal && !sig.HoldExpired {
@@ -693,8 +692,12 @@ func qualityToolResultFinal(body []byte, operation audit.Operation) bool {
 	return operation == audit.OperationResponses && qualityRequestEndsWithToolOutput(body)
 }
 
+func qualityZeroReasoningAgentTurn(sig QualityStreamSignals) bool {
+	return sig.ZeroReasoningFinal && sig.ReasoningTokens == 0 && sig.EncryptedBytes == 0
+}
+
 func qualityZeroReasoningFinalCandidate(sig QualityStreamSignals) bool {
-	return sig.ZeroReasoningFinal && !sig.HasToolCall && sig.ReasoningTokens == 0 && sig.EncryptedBytes == 0
+	return qualityZeroReasoningAgentTurn(sig) && !sig.HasToolCall
 }
 
 func qualityZeroReasoningFinalComplete(sig QualityStreamSignals) bool {

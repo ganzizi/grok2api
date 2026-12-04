@@ -110,6 +110,7 @@ func (a *Adapter) SetOAuthPool(pool *infraegress.OAuthPool) {
 	if pool == nil {
 		return
 	}
+	pool.SetFallback(a.base)
 	if transport, ok := a.http.Transport.(*egressTransport); ok {
 		transport.oauthPool = pool
 	}
@@ -1076,7 +1077,15 @@ func (a *Adapter) RefreshCredential(ctx context.Context, credential account.Cred
 	if strings.TrimSpace(refreshToken) == "" {
 		return provider.RefreshedCredential{}, &provider.CredentialRefreshError{Code: "missing_refresh_token", Message: "Refresh token is missing", Permanent: true}
 	}
-	refreshCtx := infraegress.WithCredential(ctx, credential)
+	// OAuth refresh only needs a valid proxy account suffix. SSO-linked build
+	// accounts carry an sso_ identity that the OAuth proxy does not route, so
+	// use the stable provider+ID identity for this request instead.
+	providerName := credential.Provider
+	if providerName == "" {
+		providerName = account.ProviderBuild
+	}
+	refreshCtx := infraegress.WithAccount(ctx, string(providerName), credential.ID)
+	refreshCtx = infraegress.WithEgressNode(refreshCtx, credential.EgressNodeID)
 	tokens, err := a.oauth.refreshWithClientID(refreshCtx, refreshToken, credential.OIDCClientID)
 	if err != nil {
 		return provider.RefreshedCredential{}, err
