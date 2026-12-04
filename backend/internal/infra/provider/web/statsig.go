@@ -443,7 +443,33 @@ func (a *Adapter) applySignedStatsig(ctx context.Context, request *http.Request,
 		}
 		return
 	}
-	a.log().Warn("web_statsig_fetch_failed", "method", request.Method, "path", request.URL.EscapedPath(), "error", err)
+	nodeID := uint64(0)
+	if lease != nil {
+		nodeID = lease.NodeID
+	}
+	warnKey := fmt.Sprintf("%d:%s", nodeID, request.URL.EscapedPath())
+	if a.shouldWarnStatsig(warnKey) {
+		a.log().Warn("web_statsig_fetch_failed", "method", request.Method, "path", request.URL.EscapedPath(), "error", err)
+	} else {
+		a.log().Debug("web_statsig_fetch_failed", "method", request.Method, "path", request.URL.EscapedPath(), "error", err)
+	}
+}
+
+// shouldWarnStatsig rate-limits repeated signer failures per egress node and
+// path so a broken proxy pool cannot flood logs; the first failure remains
+// visible and later ones stay at debug level
+func (a *Adapter) shouldWarnStatsig(key string) bool {
+	now := time.Now().UTC()
+	a.statsigWarnMu.Lock()
+	defer a.statsigWarnMu.Unlock()
+	if a.statsigWarnAt == nil {
+		a.statsigWarnAt = make(map[string]time.Time)
+	}
+	if last, ok := a.statsigWarnAt[key]; ok && now.Sub(last) < 10*time.Minute {
+		return false
+	}
+	a.statsigWarnAt[key] = now
+	return true
 }
 
 // WarmStatsig 只使用一个 Web 账号和一个出口租约预热共享签名，不会逐账号访问上游。
