@@ -44,6 +44,8 @@ type qualityScanState struct {
 	terminalUsageReported           bool
 	responseID                      string
 	terminal                        bool
+	completed                       bool
+	zeroReasoningFinal              bool
 	holdExpired                     bool
 	firstVisibleAt                  time.Time
 }
@@ -176,6 +178,8 @@ func (s *qualityScanState) signals() QualityStreamSignals {
 		VisibleFlushMS:        flushMS,
 		Terminal:              s.terminal,
 		HoldExpired:           s.holdExpired,
+		ZeroReasoningFinal:    s.zeroReasoningFinal,
+		Completed:             s.completed,
 	}
 }
 
@@ -358,7 +362,11 @@ func observeQualityResponses(state *qualityScanState, payload []byte) {
 	}
 	isTerminalEvent := false
 	switch event.Type {
-	case "response.completed", "response.incomplete", "response.failed":
+	case "response.completed":
+		state.terminal = true
+		state.completed = true
+		isTerminalEvent = true
+	case "response.incomplete", "response.failed":
 		state.terminal = true
 		isTerminalEvent = true
 	case "response.reasoning_text.delta", "response.reasoning_summary_text.delta":
@@ -573,6 +581,10 @@ func peekQualityStream(ctx context.Context, body io.ReadCloser, protocol string,
 }
 
 func peekQualityStreamWithDiagnostic(ctx context.Context, body io.ReadCloser, protocol string, cfg QualityRetryRuntime) (io.ReadCloser, QualityVerdict, Usage, string, QualityPeekDiagnostic, error) {
+	return peekQualityStreamWithDiagnosticFlag(ctx, body, protocol, cfg, false)
+}
+
+func peekQualityStreamWithDiagnosticFlag(ctx context.Context, body io.ReadCloser, protocol string, cfg QualityRetryRuntime, zeroReasoningFinal bool) (io.ReadCloser, QualityVerdict, Usage, string, QualityPeekDiagnostic, error) {
 	cfg = normalizeQualityRetry(cfg)
 	if body == nil {
 		return io.NopCloser(bytes.NewReader(nil)), QualityWait, Usage{}, "", QualityPeekDiagnostic{Protocol: protocol, MinOutputTokens: cfg.MinOutputTokens}, errQualityEmptyStream
@@ -582,6 +594,7 @@ func peekQualityStreamWithDiagnostic(ctx context.Context, body io.ReadCloser, pr
 		protocol:                        protocol,
 		minEncryptedBytes:               cfg.MinEncryptedBytes,
 		encryptedBytesPerReasoningToken: cfg.EncryptedBytesPerReasoningToken,
+		zeroReasoningFinal:              zeroReasoningFinal,
 	}
 	var held bytes.Buffer
 	holdTimer := time.NewTimer(cfg.HoldTimeout)

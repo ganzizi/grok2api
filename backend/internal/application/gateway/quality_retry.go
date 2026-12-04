@@ -37,9 +37,11 @@ const (
 	// failure: the request can still rotate before any bytes reach the client.
 	qualityIdleAccountCooldown = 15 * time.Minute
 	// 分时并发默认参数与全局后台影子质检并发上限。
-	defaultQualityHedgeDelay           = 8 * time.Second
-	defaultQualityHedgeMaxConcurrent   = 2
-	defaultQualityHedgeMaxShadowProbes = 8
+	defaultQualityHedgeDelay                = 8 * time.Second
+	defaultQualityHedgeMaxConcurrent        = 2
+	defaultQualityHedgeMaxShadowProbes      = 8
+	defaultMissingThinkingObservation       = 3
+	defaultMissingThinkingObservationWindow = 30 * time.Minute
 )
 
 var (
@@ -69,6 +71,11 @@ type QualityRetryRuntime struct {
 	HardTPS                         float64
 	MinGenerationMS                 int64
 	FailClosed                      bool
+	// MissingThinkingObservation counts delivered zero-reasoning final
+	// answers per account before cooling it; this keeps incidental final
+	// answers from being mistaken for a degraded account
+	MissingThinkingObservation       int
+	MissingThinkingObservationWindow time.Duration
 }
 
 // QualityStreamSignals is the hold classifier input. Tests drive this
@@ -92,6 +99,11 @@ type QualityStreamSignals struct {
 	VisibleFlushMS        int64 `json:"visible_flush_ms"`
 	Terminal              bool  `json:"terminal"`
 	HoldExpired           bool  `json:"hold_expired"`
+	// ZeroReasoningFinal marks a Responses turn whose last input item is a
+	// tool result; a completed visible message may legitimately have no
+	// reasoning and must not be withheld as a degraded dump
+	ZeroReasoningFinal bool `json:"zero_reasoning_final,omitempty"`
+	Completed          bool `json:"completed,omitempty"`
 }
 
 // QualityWithholdReason 标识流式质量闸门扣留响应的具体规则分支，用于日志与诊断定位。
@@ -171,6 +183,12 @@ func normalizeQualityRetry(cfg QualityRetryRuntime) QualityRetryRuntime {
 	}
 	if cfg.MinGenerationMS <= 0 {
 		cfg.MinGenerationMS = audit.DefaultDegradeMinGenMS
+	}
+	if cfg.MissingThinkingObservation <= 0 {
+		cfg.MissingThinkingObservation = defaultMissingThinkingObservation
+	}
+	if cfg.MissingThinkingObservationWindow <= 0 {
+		cfg.MissingThinkingObservationWindow = defaultMissingThinkingObservationWindow
 	}
 	cfg.OnExhausted = normalizeQualityExhaustionPolicy(cfg.OnExhausted)
 	return cfg
@@ -292,6 +310,18 @@ func ClassifyQualityHoldWithReason(sig QualityStreamSignals, minOutput int64) (Q
 			return QualityWithhold, reason
 		}
 		return QualityDeliver, QualityWithholdNone
+	}
+	if qualityZeroReasoningFinalCandidate(sig) {
+		// A tool-result final answer legitimately may not think. Wait for the
+		// stream to finish instead of withholding at minOutput, then deliver a
+		// completed visible message. Encrypted or claimed reasoning still goes
+		// through the strong degraded-dump rules below.
+		if qualityZeroReasoningFinalComplete(sig) {
+			return QualityDeliver, QualityWithholdNone
+		}
+		if !sig.Terminal && !sig.HoldExpired {
+			return QualityWait, QualityWithholdNone
+		}
 	}
 	if sig.HasToolCall && sig.VisibleTokens < minOutput {
 		hasEvidence := qualityToolCallHasReasoningEvidence(sig)
@@ -642,6 +672,87 @@ func qualityRequestDisablesReasoning(body []byte) bool {
 func jsonStringEquals(raw json.RawMessage, want string) bool {
 	var value string
 	return json.Unmarshal(raw, &value) == nil && strings.EqualFold(strings.TrimSpace(value), want)
+}
+
+// qualityRequestEndsWithToolOutput reports a Responses turn whose last input
+// item is a tool result. These turns are the model's final answer after a tool
+// call and may legitimately carry no reasoning
+func qualityRequestEndsWithToolOutput(body []byte) bool {
+	var payload struct {
+		Input []struct {
+			Type string `json:"type"`
+		} `json:"input"`
+	}
+	if json.Unmarshal(body, &payload) != nil || len(payload.Input) == 0 {
+		return false
+	}
+	last := strings.TrimSpace(payload.Input[len(payload.Input)-1].Type)
+	return strings.EqualFold(last, "function_call_output") || strings.EqualFold(last, "custom_tool_call_output")
+}
+
+func qualityToolResultFinal(body []byte, operation audit.Operation) bool {
+	return operation == audit.OperationResponses && qualityRequestEndsWithToolOutput(body)
+}
+
+func qualityZeroReasoningFinalCandidate(sig QualityStreamSignals) bool {
+	return sig.ZeroReasoningFinal && !sig.HasToolCall && sig.ReasoningTokens == 0 && sig.EncryptedBytes == 0
+}
+
+func qualityZeroReasoningFinalComplete(sig QualityStreamSignals) bool {
+	return sig.Completed && sig.VisibleTokens > 0
+}
+
+func qualityDeliveredZeroReasoningFinal(sig QualityStreamSignals) bool {
+	return !sig.HasReasoningDelta && qualityZeroReasoningFinalCandidate(sig) && qualityZeroReasoningFinalComplete(sig)
+}
+
+// noteZeroReasoningFinal records a delivered final answer that had no
+// reasoning. One answer is not evidence of a degraded account; repeated
+// observations inside the window trigger the existing cooldown
+func (s *Service) noteZeroReasoningFinal(ctx context.Context, requestID string, credential accountdomain.Credential, cfg QualityRetryRuntime, sig QualityStreamSignals) {
+	if !qualityDeliveredZeroReasoningFinal(sig) {
+		return
+	}
+	count, cool := s.observeMissingThinking(credential.ID, cfg)
+	if cool {
+		s.applyMissingThinkingPenalty(ctx, requestID, credential, cfg.AccountCooldown, cfg.AutoDisable)
+		return
+	}
+	s.logger.Debug("quality_zero_reasoning_final", "request_id", requestID, "account_id", credential.ID, "observation", count)
+}
+
+// observeMissingThinking counts delivered zero-reasoning final answers per
+// account. A single final answer is not evidence of a degraded account; only
+// repeated observations inside the window trigger the existing cooldown
+func (s *Service) observeMissingThinking(accountID uint64, cfg QualityRetryRuntime) (int, bool) {
+	if s == nil || accountID == 0 || cfg.MissingThinkingObservation <= 0 {
+		return 0, false
+	}
+	now := time.Now()
+	s.qualityObservationMu.Lock()
+	defer s.qualityObservationMu.Unlock()
+	if s.qualityObservations == nil {
+		s.qualityObservations = make(map[uint64]qualityObservationState)
+	}
+	if s.qualityObservationLastSweep.IsZero() || now.Sub(s.qualityObservationLastSweep) > time.Minute {
+		for id, state := range s.qualityObservations {
+			if now.Sub(state.windowStart) > cfg.MissingThinkingObservationWindow {
+				delete(s.qualityObservations, id)
+			}
+		}
+		s.qualityObservationLastSweep = now
+	}
+	state := s.qualityObservations[accountID]
+	if state.windowStart.IsZero() || now.Sub(state.windowStart) > cfg.MissingThinkingObservationWindow {
+		state = qualityObservationState{windowStart: now}
+	}
+	state.count++
+	if state.count >= cfg.MissingThinkingObservation {
+		delete(s.qualityObservations, accountID)
+		return state.count, true
+	}
+	s.qualityObservations[accountID] = state
+	return state.count, false
 }
 
 func (s *Service) applyMissingThinkingPenalty(ctx context.Context, requestID string, credential accountdomain.Credential, cooldown time.Duration, autoDisable bool) {

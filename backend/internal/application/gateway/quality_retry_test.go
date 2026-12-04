@@ -2202,6 +2202,36 @@ func TestClassifyQualityHoldWithReason(t *testing.T) {
 			minOutput: 8, want: QualityDeliver, wantReason: QualityWithholdNone,
 		},
 		{
+			name: "completed tool-result final answer without reasoning delivers",
+			sig: QualityStreamSignals{
+				VisibleTokens: 124, OutputTokens: 124, ZeroReasoningFinal: true,
+				Completed: true, Terminal: true, UsageReported: true,
+			},
+			minOutput: 8, want: QualityDeliver, wantReason: QualityWithholdNone,
+		},
+		{
+			name: "tool-result final answer waits for terminal instead of withholding at min output",
+			sig: QualityStreamSignals{
+				VisibleTokens: 12, ZeroReasoningFinal: true, FirstVisible: true, VisibleFlushMS: 20,
+			},
+			minOutput: 8, want: QualityWait, wantReason: QualityWithholdNone,
+		},
+		{
+			name: "incomplete tool-result final answer still withholds",
+			sig: QualityStreamSignals{
+				VisibleTokens: 12, ZeroReasoningFinal: true, Terminal: true,
+			},
+			minOutput: 8, want: QualityWithhold, wantReason: QualityWithholdMissingThinkingTerm,
+		},
+		{
+			name: "tool-result final answer with encrypted reasoning keeps strong signal",
+			sig: QualityStreamSignals{
+				VisibleTokens: 124, ZeroReasoningFinal: true, Completed: true, Terminal: true,
+				EncryptedBytes: 100, EncryptedFloor: 256,
+			},
+			minOutput: 8, want: QualityWithhold, wantReason: QualityWithholdMissingThinkingTerm,
+		},
+		{
 			name: "pure tool call without plaintext delivers with empty reason",
 			sig: QualityStreamSignals{
 				HasToolCall: true, VisibleTokens: 0, OutputTokens: 180, ReasoningTokens: 500, EncryptedBytes: 4000, Terminal: true,
@@ -2276,6 +2306,110 @@ func TestClassifyQualityHoldWithReason(t *testing.T) {
 				t.Fatalf("ClassifyQualityHold = %s, diverged from ClassifyQualityHoldWithReason = %s", legacy, got)
 			}
 		})
+	}
+}
+
+func TestQualityToolResultFinalRequest(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		body string
+		want bool
+	}{
+		{name: "function call output", body: `{"input":[{"role":"user","content":"hi"},{"type":"function_call_output","call_id":"c","output":"ok"}]}`, want: true},
+		{name: "custom tool call output", body: `{"input":[{"type":"custom_tool_call_output","call_id":"c","output":"ok"}]}`, want: true},
+		{name: "last item is user", body: `{"input":[{"type":"function_call_output","call_id":"c","output":"ok"},{"role":"user","content":"go"}]}`, want: false},
+		{name: "no input", body: `{}`, want: false},
+		{name: "invalid json", body: `{`, want: false},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := qualityRequestEndsWithToolOutput([]byte(tt.body)); got != tt.want {
+				t.Fatalf("qualityRequestEndsWithToolOutput = %v, want %v", got, tt.want)
+			}
+			if got := qualityToolResultFinal([]byte(tt.body), audit.OperationChat); got {
+				t.Fatal("chat operation must not be treated as a responses tool-result final turn")
+			}
+		})
+	}
+}
+
+func TestObserveMissingThinkingUsesThreshold(t *testing.T) {
+	t.Parallel()
+	service := NewService(nil, nil, nil, nil, nil, nil, nil, 1)
+	cfg := normalizeQualityRetry(QualityRetryRuntime{
+		MissingThinkingObservation: 3, MissingThinkingObservationWindow: time.Minute,
+	})
+	for want := 1; want <= 2; want++ {
+		count, cool := service.observeMissingThinking(42, cfg)
+		if cool || count != want {
+			t.Fatalf("observation %d = (%d, %v), want (%d, false)", want, count, cool, want)
+		}
+	}
+	count, cool := service.observeMissingThinking(42, cfg)
+	if !cool || count != 3 {
+		t.Fatalf("threshold observation = (%d, %v), want (3, true)", count, cool)
+	}
+	if count, cool := service.observeMissingThinking(43, cfg); cool || count != 1 {
+		t.Fatalf("other account observation = (%d, %v), want (1, false)", count, cool)
+	}
+}
+
+func TestObserveQualityChunkMarksCompletedFinalAnswer(t *testing.T) {
+	t.Parallel()
+	state := qualityScanState{protocol: qualityProtocolResponses, zeroReasoningFinal: true}
+	ObserveQualityChunk(&state, []byte("data: {\"type\":\"response.output_text.delta\",\"delta\":\"The task is complete and the file is ready.\"}\n\n"))
+	ObserveQualityChunk(&state, []byte("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-1\",\"usage\":{\"output_tokens\":124}}}\n\n"))
+	sig := state.signals()
+	if !sig.Completed || !sig.Terminal || sig.VisibleTokens == 0 {
+		t.Fatalf("signals = %+v, want completed terminal visible", sig)
+	}
+	if verdict, reason := ClassifyQualityHoldWithReason(sig, 8); verdict != QualityDeliver || reason != QualityWithholdNone {
+		t.Fatalf("completed final answer = (%s, %q), want deliver", verdict, reason)
+	}
+}
+
+func TestAttemptLoopDeliversToolResultFinalWithoutReasoning(t *testing.T) {
+	ctx := context.Background()
+	finalAnswer := sse(
+		`data: {"type":"response.created","response":{"id":"resp-final","model":"grok-4.7"}}`,
+		`data: {"type":"response.output_text.delta","delta":"The game is complete and the file is ready."}`,
+		`data: {"type":"response.completed","response":{"id":"resp-final","model":"grok-4.7","usage":{"output_tokens":124,"output_tokens_details":{"reasoning_tokens":0}}}}`,
+	)
+	service, accounts, credentials, key, _ := setupQualityHoldLoopTest(
+		t,
+		[]string{"tool-final"},
+		map[int][]scriptedBuildResponse{0: {{status: http.StatusOK, body: finalAnswer}}},
+		QualityRetryRuntime{
+			Enabled: true, MaxAttempts: 2, MinOutputTokens: 8,
+			OnExhausted: qualityRetryFailClosed, HoldTimeout: time.Second,
+			MissingThinkingObservation: 3, MissingThinkingObservationWindow: time.Minute,
+		},
+	)
+	result, err := service.CreateResponse(ctx, Input{
+		RequestID: "req-tool-final", ClientKey: key, PublicModel: "grok-4.7", Streaming: true,
+		Body: []byte(`{"model":"grok-4.7","stream":true,"input":[{"role":"user","content":"go"},{"type":"function_call_output","call_id":"c","output":"ok"}]}`),
+	})
+	if err != nil {
+		t.Fatalf("tool-result final answer must be delivered, err=%v", err)
+	}
+	body, readErr := io.ReadAll(result.Body)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if !strings.Contains(string(body), "The game is complete") {
+		t.Fatalf("delivered body = %q", body)
+	}
+	result.Finalize(Usage{Reported: true, OutputTokens: 124}, "resp-final", "")
+	_ = result.Body.Close()
+
+	account, err := accounts.Get(ctx, credentials[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !account.Enabled || account.LastError == lastErrorMissingThinkingDisabled {
+		t.Fatalf("a single zero-reasoning final answer must not disable the account: %#v", account)
 	}
 }
 

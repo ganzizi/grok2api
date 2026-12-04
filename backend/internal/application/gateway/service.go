@@ -234,8 +234,16 @@ type Service struct {
 	modelSyncing                map[uint64]struct{}
 	markBuildChatDeniedAsReauth atomic.Bool
 	qualityRetry                atomic.Pointer[QualityRetryRuntime]
+	qualityObservationMu        sync.Mutex
+	qualityObservations         map[uint64]qualityObservationState
+	qualityObservationLastSweep time.Time
 	shadowQualitySlots          chan struct{}
 	shadowQualityWG             sync.WaitGroup
+}
+
+type qualityObservationState struct {
+	count       int
+	windowStart time.Time
 }
 
 type teamModelRateLimit struct {
@@ -274,8 +282,9 @@ func NewService(models routeResolver, audits auditRecorder, accounts *accountapp
 		models: models, audits: audits, accounts: accounts, clientKeys: clientKeys, providers: providers,
 		selector: selector, responses: responses, logger: slog.Default(),
 		rateLimits: make(map[string]teamModelRateLimit), rateLimitTeams: make(map[uint64]teamRateLimitObservation),
-		modelSyncing:       make(map[uint64]struct{}),
-		shadowQualitySlots: make(chan struct{}, defaultQualityHedgeMaxShadowProbes),
+		modelSyncing:        make(map[uint64]struct{}),
+		qualityObservations: make(map[uint64]qualityObservationState),
+		shadowQualitySlots:  make(chan struct{}, defaultQualityHedgeMaxShadowProbes),
 	}
 	service.UpdateMaxAttempts(maxAttempts)
 	return service
@@ -1054,6 +1063,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 	// nor new evidence and can multiply a slow/failing probe.
 	holdCfg := s.qualityRetryConfig()
 	qualityHoldEnabled := shouldHoldQualityStream(input, ownership, route, operation, holdCfg)
+	zeroReasoningFinal := qualityToolResultFinal(input.Body, operation)
 	qualityCrossAccountReplay := canReplayQualityHoldAcrossAccounts(input, ownership)
 	attemptPolicy := newRequestRoutingAttemptPolicy(int(s.maxAttempts.Load()), ownership != nil || input.ForcedAccountID != 0)
 	idempotencyID, _ := security.NewOpaqueToken(18)
@@ -1285,6 +1295,7 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 			selection:          selection,
 			attemptPolicy:      attemptPolicy,
 			holdCfg:            holdCfg,
+			zeroReasoningFinal: zeroReasoningFinal,
 			auditBase:          &auditBase,
 			startedAt:          startedAt,
 			egressTrace:        egressTrace,
@@ -1695,7 +1706,7 @@ attemptLoop:
 		if response.StatusCode >= 200 && response.StatusCode < 300 {
 			s.selector.markSuccess(ctx, credential, lease.QuotaProbe)
 			if qualityHoldEnabled {
-				replay, verdict, peekUsage, _, peekDiag, peekErr := peekQualityStreamWithDiagnostic(ctx, response.Body, qualityProtocolForOperation(operation), holdCfg)
+				replay, verdict, peekUsage, _, peekDiag, peekErr := peekQualityStreamWithDiagnosticFlag(ctx, response.Body, qualityProtocolForOperation(operation), holdCfg, zeroReasoningFinal)
 				if peekErr != nil {
 					if replay != nil {
 						_ = replay.Close()
@@ -1737,6 +1748,9 @@ attemptLoop:
 					hasNextAccount = selection != nil && selection.hasAvailableCandidate(excluded, !quotaProbeAttempted)
 				}
 				commit := CommitQualityHold(verdict, qualityAccountAttempts-1, holdCfg.MaxAttempts, hasNextAccount, holdCfg.OnExhausted)
+				if verdict == QualityDeliver {
+					s.noteZeroReasoningFinal(ctx, input.RequestID, credential, holdCfg, peekDiag.Signals)
+				}
 				if verdict == QualityWithhold {
 					s.applyMissingThinkingPenalty(ctx, input.RequestID, credential, holdCfg.AccountCooldown, holdCfg.AutoDisable)
 				}

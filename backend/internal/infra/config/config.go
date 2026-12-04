@@ -314,6 +314,10 @@ type QualityGuardRequestRetryConfig struct {
 	HedgeDelay Duration `yaml:"hedgeDelay"`
 	// HedgeMaxConcurrent 单请求分时并发的最大同时在飞账号数，默认 2。
 	HedgeMaxConcurrent int `yaml:"hedgeMaxConcurrent"`
+	// MissingThinkingObservation 是同一账号在窗口内累计多少次“零推理收尾”才冷却，默认 3。
+	MissingThinkingObservation int `yaml:"missingThinkingObservation"`
+	// MissingThinkingObservationWindow 是零推理收尾观察窗口，默认 30m。
+	MissingThinkingObservationWindow Duration `yaml:"missingThinkingObservationWindow"`
 }
 
 type ClientKeyDefaultsConfig struct {
@@ -843,6 +847,12 @@ func validateQualityGuardRequestRetry(value QualityGuardRequestRetryConfig) erro
 	}
 	if value.HedgeMaxConcurrent != 0 && (value.HedgeMaxConcurrent < 2 || value.HedgeMaxConcurrent > 6) {
 		return errors.New("qualityGuard.requestRetry.hedgeMaxConcurrent 必须在 2 到 6 之间")
+	}
+	if value.MissingThinkingObservation != 0 && (value.MissingThinkingObservation < 1 || value.MissingThinkingObservation > 20) {
+		return errors.New("qualityGuard.requestRetry.missingThinkingObservation 必须在 1 到 20 之间")
+	}
+	if d := value.MissingThinkingObservationWindow.Value(); d != 0 && (d < time.Minute || d > 24*time.Hour) {
+		return errors.New("qualityGuard.requestRetry.missingThinkingObservationWindow 必须在 1m 到 24h 之间")
 	}
 	return nil
 }

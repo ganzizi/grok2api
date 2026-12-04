@@ -35,6 +35,7 @@ type hedgeResponseParams struct {
 	selection          *selectionSession
 	attemptPolicy      routingAttemptPolicy
 	holdCfg            QualityRetryRuntime
+	zeroReasoningFinal bool
 	auditBase          *audit.Record
 	startedAt          time.Time
 	egressTrace        *infraegress.Trace
@@ -865,7 +866,7 @@ handleHedgeResponse:
 	}
 
 	s.selector.markSuccess(context.Background(), credential, branch.lease.QuotaProbe)
-	replay, verdict, peekUsage, _, peekDiag, peekErr := peekQualityStreamWithDiagnostic(branch.branchCtx, response.Body, qualityProtocolForOperation(p.operation), p.holdCfg)
+	replay, verdict, peekUsage, _, peekDiag, peekErr := peekQualityStreamWithDiagnosticFlag(branch.branchCtx, response.Body, qualityProtocolForOperation(p.operation), p.holdCfg, p.zeroReasoningFinal)
 	if peekErr != nil {
 		if replay != nil {
 			_ = replay.Close()
@@ -901,6 +902,7 @@ handleHedgeResponse:
 	response.Body = replay
 
 	if verdict == QualityDeliver {
+		s.noteZeroReasoningFinal(context.Background(), p.input.RequestID, credential, p.holdCfg, peekDiag.Signals)
 		if diagnostic := response.RecoveredPrimaryFailure; diagnostic != nil {
 			recoveredFailure := newHTTPUpstreamFailure(diagnostic.StatusCode, diagnostic.Body, credential.ID, credential.Name)
 			if recoveredFailure.AccountBlocked || (credential.Provider == accountdomain.ProviderBuild && s.shouldInvalidateBuildForbidden(recoveredFailure)) {
