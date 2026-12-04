@@ -854,6 +854,12 @@ func (m *Manager) acquire(ctx context.Context, scope domain.Scope, affinity stri
 			if strings.TrimSpace(selected.EncryptedProxyURL) == "" {
 				return m.acquireUnavailableFallback(ctx, scope, affinity, allowDirect, encryptedCredentialCookies, managedClearance, fmt.Errorf("绑定出口节点 %d 未配置代理地址", boundNodeID))
 			}
+			if !qualityProbe && selected.ProbeStatus == domain.ProbeStatusUnhealthy {
+				probeInterval := m.operationsProbeInterval(ctx, now)
+				if nodeErr := nodeProbeUnhealthy(selected, now, probeInterval); nodeErr != nil {
+					return m.acquireUnavailableFallback(ctx, scope, affinity, allowDirect, encryptedCredentialCookies, managedClearance, nodeErr)
+				}
+			}
 			proxyPool := m.isProxyPoolNode(selected)
 			// An IP-throttle cooldown only steers routing; bound work (video
 			// download, statsig) on that node must still get its lease.
@@ -885,6 +891,7 @@ func (m *Manager) acquire(ctx context.Context, scope domain.Scope, affinity stri
 			}
 		}
 	}
+	probeInterval := probeIntervalFromConfig(fallbackConfig, fallbackConfigErr == nil && fallbackSupported)
 	for _, candidateScope := range fallbackScopes(scope) {
 		nodes, err := m.listNodes(ctx, candidateScope, now)
 		if err != nil {
@@ -901,6 +908,9 @@ func (m *Manager) acquire(ctx context.Context, scope domain.Scope, affinity stri
 				continue
 			}
 			configured = true
+			if nodeProbeUnhealthy(node, now, probeInterval) != nil {
+				continue
+			}
 			proxyPool := m.isProxyPoolNode(node)
 			if node.CooldownUntil == nil || !now.Before(*node.CooldownUntil) || proxyPool {
 				if proxyPool {
@@ -2401,6 +2411,32 @@ func (m *Manager) isStickyProxyNode(value domain.Node) bool {
 
 func (m *Manager) isProxyPoolNode(value domain.Node) bool {
 	return value.ProxyPool || m.isStickyProxyNode(value)
+}
+
+// nodeProbeUnhealthy reports only fresh failures. A stale probe must not block
+// a node forever when the probe worker is paused or the node has recovered
+func nodeProbeUnhealthy(value domain.Node, now time.Time, probeInterval time.Duration) *domain.NodeProbeUnhealthyError {
+	if value.ProbeStatus != domain.ProbeStatusUnhealthy || !value.ProbeFreshAt(now, probeInterval) {
+		return nil
+	}
+	return &domain.NodeProbeUnhealthyError{
+		NodeID: value.ID, NodeName: value.Name, ProbedAt: *value.LastProbedAt,
+		RetryAfter: max(probeInterval*2, time.Minute) - now.Sub(value.LastProbedAt.UTC()),
+	}
+}
+
+// operationsProbeInterval returns the configured probe cadence or the default
+// when the repository does not expose operations settings
+func (m *Manager) operationsProbeInterval(ctx context.Context, now time.Time) time.Duration {
+	config, supported, err := m.loadOperationsConfig(ctx, now)
+	return probeIntervalFromConfig(config, err == nil && supported)
+}
+
+func probeIntervalFromConfig(config domain.OperationsConfig, available bool) time.Duration {
+	if available && config.ProbeIntervalSeconds > 0 {
+		return time.Duration(config.ProbeIntervalSeconds) * time.Second
+	}
+	return time.Duration(domain.DefaultOperationsConfig().ProbeIntervalSeconds) * time.Second
 }
 
 func (m *Manager) invalidateClientLocked(nodeID uint64) []requestClient {

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	accountdomain "github.com/chenyme/grok2api/backend/internal/domain/account"
+	egressdomain "github.com/chenyme/grok2api/backend/internal/domain/egress"
 	"github.com/chenyme/grok2api/backend/internal/infra/persistence/relational"
 	"github.com/chenyme/grok2api/backend/internal/infra/provider"
 	"github.com/chenyme/grok2api/backend/internal/infra/runtime/memory"
@@ -167,6 +168,57 @@ func TestQuotaRefreshFailureUsesBoundedExponentialBackoff(t *testing.T) {
 		if state.failures != failure || !state.pending || delay < maximum/2 || delay > maximum {
 			t.Fatalf("failure=%d state=%#v delay=%s range=[%s,%s]", failure, state, delay, maximum/2, maximum)
 		}
+	}
+}
+
+func TestQuotaRefreshSkipsFreshUnhealthyEgressNode(t *testing.T) {
+	ctx := context.Background()
+	database, err := relational.OpenSQLite(ctx, filepath.Join(t.TempDir(), "unhealthy-egress-quota.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+	if err := database.InitializeSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+	accounts := relational.NewAccountRepository(database)
+	credential, _, err := accounts.UpsertByIdentity(ctx, accountdomain.Credential{
+		Provider: accountdomain.ProviderWeb, AuthType: accountdomain.AuthTypeSSO,
+		Name: "web-unhealthy-node", SourceKey: "web-unhealthy-node", EncryptedAccessToken: "encrypted",
+		Enabled: true, AuthStatus: accountdomain.AuthStatusActive,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 4, 14, 0, 0, 0, time.UTC)
+	nodeErr := &egressdomain.NodeProbeUnhealthyError{
+		NodeID: 13, NodeName: "web-resin-proxyscrape003", ProbedAt: now.Add(-time.Minute),
+		RetryAfter: 30 * time.Minute,
+	}
+	adapter := &sharedWeeklyImagineAdapter{modeErr: nodeErr}
+	service := NewService(accounts, nil, nil, nil, provider.NewRegistry(adapter), nil, nil)
+	service.now = func() time.Time { return now }
+	service.QueueQuotaRefresh(credential.ID, "weekly")
+	request := <-service.quotaRefreshQueue
+	service.quotaRefreshMu.Lock()
+	state := service.quotaRefreshes[request.key]
+	state.queued = false
+	state.running = true
+	service.quotaRefreshMu.Unlock()
+
+	service.runQuotaRefresh(ctx, request)
+
+	if calls := adapter.modeCalls.Load(); calls != 1 {
+		t.Fatalf("adapter calls = %d, want 1", calls)
+	}
+	service.quotaRefreshMu.Lock()
+	state = service.quotaRefreshes[request.key]
+	service.quotaRefreshMu.Unlock()
+	if state == nil || state.running || !state.pending || state.failures != 1 {
+		t.Fatalf("unhealthy egress state = %#v", state)
+	}
+	if delay := state.nextAttemptAt.Sub(now); delay < 30*time.Minute {
+		t.Fatalf("retry delay = %s, want at least 30m", delay)
 	}
 }
 
@@ -1350,6 +1402,7 @@ type imagineQuotaGroupAdapter struct {
 type sharedWeeklyImagineAdapter struct {
 	groupCalls atomic.Int64
 	modeCalls  atomic.Int64
+	modeErr    error
 }
 
 func (a *sharedWeeklyImagineAdapter) Provider() accountdomain.Provider {
@@ -1369,6 +1422,9 @@ func (a *sharedWeeklyImagineAdapter) SyncQuota(context.Context, accountdomain.Cr
 
 func (a *sharedWeeklyImagineAdapter) SyncQuotaMode(_ context.Context, credential accountdomain.Credential, mode string) (accountdomain.QuotaWindow, error) {
 	a.modeCalls.Add(1)
+	if a.modeErr != nil {
+		return accountdomain.QuotaWindow{}, a.modeErr
+	}
 	if mode != "weekly" {
 		return accountdomain.QuotaWindow{}, fmt.Errorf("unexpected quota mode %q", mode)
 	}

@@ -1,6 +1,25 @@
 package egress
 
-import "time"
+import (
+	"fmt"
+	"time"
+)
+
+// NodeProbeUnhealthyError marks a bound egress node whose latest probe failed
+// and is still inside the routing trust window. Callers can skip the node and
+// wait for RetryAfterDuration before asking again
+type NodeProbeUnhealthyError struct {
+	NodeID     uint64
+	NodeName   string
+	ProbedAt   time.Time
+	RetryAfter time.Duration
+}
+
+func (e *NodeProbeUnhealthyError) Error() string {
+	return fmt.Sprintf("egress node %d (%s) probe unhealthy at %s", e.NodeID, e.NodeName, e.ProbedAt.UTC().Format(time.RFC3339))
+}
+
+func (e *NodeProbeUnhealthyError) RetryAfterDuration() time.Duration { return e.RetryAfter }
 
 type Mode string
 
@@ -54,6 +73,16 @@ type Node struct {
 	AssignedAccountCount        int
 	CreatedAt                   time.Time
 	UpdatedAt                   time.Time
+}
+
+// ProbeFreshAt reports whether the last probe result is recent enough to trust
+// for routing. The window covers two probe cycles so a delayed probe still
+// counts
+func (value Node) ProbeFreshAt(now time.Time, probeInterval time.Duration) bool {
+	if value.LastProbedAt == nil {
+		return false
+	}
+	return now.Sub(value.LastProbedAt.UTC()) <= max(probeInterval*2, time.Minute)
 }
 
 type PublicNode struct {

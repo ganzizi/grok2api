@@ -1182,6 +1182,48 @@ func TestAcquireCredentialUsesConfiguredFixedFallbackWhenBoundNodeIsUnavailable(
 	}
 }
 
+func TestAcquireCredentialEgressProbeFreshness(t *testing.T) {
+	cipher, err := security.NewCipher("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxyURL, err := cipher.Encrypt("http://127.0.0.1:9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	cases := []struct {
+		name          string
+		probedAt      time.Time
+		wantUnhealthy bool
+	}{
+		{name: "fresh probe rejects bound node", probedAt: now, wantUnhealthy: true},
+		{name: "stale probe keeps bound node", probedAt: now.Add(-time.Hour), wantUnhealthy: false},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			manager := NewManager(egressRepositoryTestStub{nodes: []domain.Node{{
+				ID: 1, Name: "web-node", Scope: domain.ScopeWeb, Enabled: true, Health: 1,
+				EncryptedProxyURL: proxyURL, ProbeStatus: domain.ProbeStatusUnhealthy, LastProbedAt: &testCase.probedAt,
+			}}}, cipher)
+			lease, err := manager.AcquireCredential(context.Background(), domain.ScopeWeb, accountdomain.Credential{
+				ID: 42, Provider: accountdomain.ProviderWeb, EgressNodeID: 1,
+			})
+			var nodeErr *domain.NodeProbeUnhealthyError
+			found := errors.As(err, &nodeErr)
+			if found != testCase.wantUnhealthy {
+				t.Fatalf("unhealthy error = %v, want %v", err, testCase.wantUnhealthy)
+			}
+			if found && (nodeErr.NodeID != 1 || nodeErr.NodeName != "web-node") {
+				t.Fatalf("node error = %#v", nodeErr)
+			}
+			if lease != nil {
+				lease.Release()
+			}
+		})
+	}
+}
+
 func TestFlareSolverrModeIgnoresCredentialCookie(t *testing.T) {
 	cipher, err := security.NewCipher("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
 	if err != nil {

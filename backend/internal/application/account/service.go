@@ -20,6 +20,7 @@ import (
 	auditapp "github.com/chenyme/grok2api/backend/internal/application/audit"
 	egressapp "github.com/chenyme/grok2api/backend/internal/application/egress"
 	accountdomain "github.com/chenyme/grok2api/backend/internal/domain/account"
+	egressdomain "github.com/chenyme/grok2api/backend/internal/domain/egress"
 	"github.com/chenyme/grok2api/backend/internal/infra/provider"
 	"github.com/chenyme/grok2api/backend/internal/infra/security"
 	"github.com/chenyme/grok2api/backend/internal/pkg/batch"
@@ -3689,10 +3690,21 @@ func (s *Service) runQuotaRefresh(parent context.Context, request quotaRefreshRe
 		}
 		cancel()
 		if refreshErr != nil || !acquired {
-			if errors.Is(refreshErr, provider.ErrEgressBlocked) {
+			retryAfter := provider.ErrorRetryAfter(refreshErr)
+			outcome := "retry"
+			var nodeErr *egressdomain.NodeProbeUnhealthyError
+			if errors.As(refreshErr, &nodeErr) {
+				warnKey := "egress_unhealthy:" + strconv.FormatUint(nodeErr.NodeID, 10)
+				if s.shouldWarnQuotaRefresh(warnKey) {
+					s.logger.Warn("quota_refresh_egress_unhealthy", "account_id", request.accountID, "mode", refreshMode, "node_id", nodeErr.NodeID, "node_name", nodeErr.NodeName, "probed_at", nodeErr.ProbedAt)
+				} else {
+					s.logger.Debug("quota_refresh_egress_unhealthy", "account_id", request.accountID, "mode", refreshMode, "node_id", nodeErr.NodeID, "node_name", nodeErr.NodeName, "probed_at", nodeErr.ProbedAt)
+				}
+				outcome = "skipped"
+			} else if errors.Is(refreshErr, provider.ErrEgressBlocked) {
 				// The adapter already logged the egress block once; every
 				// account behind it waits for the shared cool-down.
-				s.logger.Debug("quota_refresh_egress_blocked", "account_id", request.accountID, "mode", refreshMode, "retry_after", provider.ErrorRetryAfter(refreshErr))
+				s.logger.Debug("quota_refresh_egress_blocked", "account_id", request.accountID, "mode", refreshMode, "retry_after", retryAfter)
 			} else if refreshErr != nil && !errors.Is(refreshErr, context.Canceled) {
 				warnKey := refreshMode + ":" + fmt.Sprintf("%T", refreshErr)
 				if s.shouldWarnQuotaRefresh(warnKey) {
@@ -3701,8 +3713,8 @@ func (s *Service) runQuotaRefresh(parent context.Context, request quotaRefreshRe
 					s.logger.Debug("quota_refresh_failed", "account_id", request.accountID, "mode", refreshMode, "error", refreshErr)
 				}
 			}
-			s.deferQuotaRefreshAfter(request.key, provider.ErrorRetryAfter(refreshErr))
-			perfmetrics.Default.Add("quota_refresh_events", perfmetrics.Labels{Subsystem: "quota", Stage: "refresh", Outcome: "retry"}, 1)
+			s.deferQuotaRefreshAfter(request.key, retryAfter)
+			perfmetrics.Default.Add("quota_refresh_events", perfmetrics.Labels{Subsystem: "quota", Stage: "refresh", Outcome: outcome}, 1)
 			return
 		}
 
