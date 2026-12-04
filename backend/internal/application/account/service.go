@@ -80,6 +80,7 @@ const (
 	quotaRefreshSharedPoll                        = time.Second
 	quotaRefreshBackoffBase                       = time.Second
 	quotaRefreshBackoffMax                        = time.Minute
+	quotaRefreshWarnInterval                      = 10 * time.Minute
 	// usage-status lags execution by ~45s; sampling faster only re-reads stale values.
 	consoleQuotaRefreshMinInterval                = 60 * time.Second
 	unknownRemoteQuotaProbeDelay    time.Duration = 5 * time.Minute
@@ -438,6 +439,8 @@ type Service struct {
 	observedModelShards [observedModelLockShards]observedModelShard
 	quotaRefreshMu      sync.Mutex
 	quotaRefreshes      map[string]*quotaRefreshState
+	quotaRefreshWarnMu  sync.Mutex
+	quotaRefreshWarnAt  map[string]time.Time
 	quotaRefreshQueue   chan quotaRefreshRequest
 	quotaRefreshWake    chan struct{}
 	conversionPool      *batch.Pool
@@ -503,6 +506,7 @@ func NewService(accounts repository.AccountRepository, audits repository.AuditRe
 		accounts: accounts, audits: audits, deviceSessions: deviceSessions, sticky: sticky,
 		providers: providers, cipher: cipher, refreshLock: refreshLock,
 		lastRefreshAt: make(map[uint64]time.Time), quotaRefreshes: make(map[string]*quotaRefreshState),
+		quotaRefreshWarnAt:    make(map[string]time.Time),
 		quotaRefreshQueue:     make(chan quotaRefreshRequest, quotaRefreshQueueSize),
 		quotaRefreshWake:      make(chan struct{}, 1),
 		credentialRefreshWake: make(chan struct{}, 1),
@@ -3690,7 +3694,12 @@ func (s *Service) runQuotaRefresh(parent context.Context, request quotaRefreshRe
 				// account behind it waits for the shared cool-down.
 				s.logger.Debug("quota_refresh_egress_blocked", "account_id", request.accountID, "mode", refreshMode, "retry_after", provider.ErrorRetryAfter(refreshErr))
 			} else if refreshErr != nil && !errors.Is(refreshErr, context.Canceled) {
-				s.logger.Warn("quota_refresh_failed", "account_id", request.accountID, "mode", refreshMode, "error", refreshErr)
+				warnKey := strconv.FormatUint(request.accountID, 10) + ":" + refreshMode
+				if s.shouldWarnQuotaRefresh(warnKey) {
+					s.logger.Warn("quota_refresh_failed", "account_id", request.accountID, "mode", refreshMode, "error", refreshErr)
+				} else {
+					s.logger.Debug("quota_refresh_failed", "account_id", request.accountID, "mode", refreshMode, "error", refreshErr)
+				}
 			}
 			s.deferQuotaRefreshAfter(request.key, provider.ErrorRetryAfter(refreshErr))
 			perfmetrics.Default.Add("quota_refresh_events", perfmetrics.Labels{Subsystem: "quota", Stage: "refresh", Outcome: "retry"}, 1)
@@ -3762,6 +3771,23 @@ func (s *Service) runQuotaRefresh(parent context.Context, request quotaRefreshRe
 		}
 		s.quotaRefreshMu.Unlock()
 	}
+}
+
+// shouldWarnQuotaRefresh rate-limits repeated same-account warnings so an
+// unhealthy egress pool cannot flood logs; the first failure stays visible and
+// the rest remain at debug level
+func (s *Service) shouldWarnQuotaRefresh(key string) bool {
+	now := s.now().UTC()
+	s.quotaRefreshWarnMu.Lock()
+	defer s.quotaRefreshWarnMu.Unlock()
+	if s.quotaRefreshWarnAt == nil {
+		s.quotaRefreshWarnAt = make(map[string]time.Time)
+	}
+	if last, ok := s.quotaRefreshWarnAt[key]; ok && now.Sub(last) < quotaRefreshWarnInterval {
+		return false
+	}
+	s.quotaRefreshWarnAt[key] = now
+	return true
 }
 
 func (s *Service) deferQuotaRefresh(key string) {
