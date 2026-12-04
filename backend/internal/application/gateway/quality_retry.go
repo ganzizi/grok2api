@@ -485,23 +485,32 @@ func shouldHoldQualityStream(input Input, ownership *inferencedomain.ResponseOwn
 	}
 	switch operation {
 	case audit.OperationChat, audit.OperationResponses, audit.OperationMessages, "":
+	case audit.OperationCompaction:
+		// A classified compact request normally sets skipQualityHold. Keep the
+		// guard only for an explicit trigger body; an empty compact request is a
+		// system summary and does not hold.
+		return classifyResponsesCompactionRequest(input.Body) == responsesCompactionTrigger
 	default:
 		return false
 	}
-	// Context compaction is a system summary operation, not a normal reasoning
-	// turn. Holding it can quarantine a healthy account for producing the
-	// expected summary without streamed reasoning. Keep both compaction forms
-	// excluded even if a caller reaches this gate without skipQualityHold.
-	if isResponsesCompactionRequest(input.Body) {
+	// The canonical TUI prompt is safe to exclude at the body level on the
+	// Responses path. Chat/Messages rely on skipQualityHold being set by their
+	// classifier: holding an unclassified compact body is what keeps a missing
+	// wiring bug from leaking a degraded summary.
+	if operation == audit.OperationResponses && isClientTUICompactionRequest(input.Body) {
 		return false
 	}
-	if route.Provider != accountdomain.ProviderBuild && route.Provider != accountdomain.ProviderConsole {
+	// The sidecar manages Build egress only. Keep Console streaming on its
+	// native path so the Build-specific quality policy cannot reject valid
+	// Console reasoning responses.
+	if route.Provider != accountdomain.ProviderBuild {
 		return false
 	}
-	// TUI commonly declares tools and follow-ups carry previous_response_id.
-	// They still need quality classification, but replay safety is decided
-	// separately: detecting a degraded response must not imply that an
-	// account-bound or side-effecting request can run on another account.
+	// TUI always declares tools (including hosted web_search / image jobs) and
+	// follow-ups carry previous_response_id. Skipping either let 0-thinking
+	// dumps through on the common agent loop. Keep holding; the attempt loop
+	// unpins after the first missing-thinking hit. Skip only when the request
+	// explicitly disables reasoning.
 	if qualityRequestDisablesReasoning(input.Body) {
 		return false
 	}

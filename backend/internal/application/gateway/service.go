@@ -552,27 +552,20 @@ func (s *Service) checkLedgerReady() error {
 
 func (s *Service) CreateResponse(ctx context.Context, input Input) (*Result, error) {
 	input.Operation = audit.OperationResponses
-	switch classifyResponsesCompactionRequest(input.Body) {
-	case responsesCompactionTrigger:
-		input.Operation = audit.OperationCompaction
-	case responsesCompactionTUI:
-		// Grok TUI compaction is still a normal Responses request. Keep its
-		// routing, Provider normalization, and stored-response behavior intact;
-		// only its audit classification and quality-hold policy differ.
-		input.auditOperation = audit.OperationCompaction
-		input.skipQualityHold = true
-	}
+	applyResponsesCompactionClassification(&input)
 	return s.createResponseAt(ctx, input, "/responses")
 }
 
 func (s *Service) CreateChatCompletion(ctx context.Context, input Input) (*Result, error) {
 	input.Operation = audit.OperationChat
+	applyTUICompactionQualitySkip(&input)
 	return s.createResponseAt(ctx, input, "/responses")
 }
 
 // CreateMessage executes an Anthropic Messages request through the unified Responses upstream.
 func (s *Service) CreateMessage(ctx context.Context, input Input) (*Result, error) {
 	input.Operation = audit.OperationMessages
+	applyTUICompactionQualitySkip(&input)
 	return s.createResponseAt(ctx, input, "/responses")
 }
 
@@ -1346,6 +1339,15 @@ attemptLoop:
 				pinnedID = input.ForcedAccountID
 			}
 			failureAttempts.captureSelectionFailure(pinnedID, "", err)
+			// previous_response_id pins the first attempt to one account.
+			// If that account is already quota-exhausted or cooling, keep
+			// the successful-path pin invariant but fail over to the pool
+			// instead of aborting the whole request.
+			if input.ForcedAccountID == 0 && ownership != nil && pinnedSelectionAllowsPoolFailover(err) {
+				s.logger.Warn("pinned_account_unavailable_failover", "request_id", input.RequestID, "account_id", ownership.AccountID, "error", err)
+				ownership = releasePinnedOwnership(s, &input, ownership, excluded, &qualityCrossAccountReplay, &attemptPolicy)
+				continue
+			}
 			break
 		}
 		excluded[lease.Credential.ID] = true
@@ -1614,6 +1616,7 @@ attemptLoop:
 				goto handleResponse
 			}
 			failureHandled := false
+			releasedFreeQuotaPin := false
 			if lease.QuotaMode != "" && (response.StatusCode == http.StatusTooManyRequests || credential.Provider == accountdomain.ProviderConsole && response.StatusCode == http.StatusPaymentRequired) {
 				state, reconcileErr := s.accounts.ReconcileRateLimit(ctx, credential.ID, lease.QuotaMode, retryAfter)
 				s.applyRateLimitReconciliation(ctx, credential, response.StatusCode, retryAfter, state, reconcileErr)
@@ -1623,12 +1626,14 @@ attemptLoop:
 				// period is not a reliable reset promise. Probe again after 24 hours.
 				s.selector.MarkFreeQuotaExhausted(ctx, credential, used, limit)
 				failureHandled = true
+				releasedFreeQuotaPin = true
 			} else if lastFailure.ModelQuotaExhausted {
 				s.selector.MarkModelQuotaExhausted(ctx, credential, lease.Billing, route.UpstreamModel, retryAfter)
 				failureHandled = true
 			} else if lastFailure.FreeQuotaExhausted {
 				s.selector.MarkFreeQuotaExhausted(ctx, credential, 0, 0)
 				failureHandled = true
+				releasedFreeQuotaPin = true
 			} else if lastFailure.SpendingLimitBlocked || lastFailure.QuotaExhausted {
 				err := s.selector.MarkPaymentQuotaExhausted(ctx, credential, quotaRecoveryHints{Billing: lease.Billing})
 				failureHandled = err == nil
@@ -1674,6 +1679,10 @@ attemptLoop:
 			lease.Release()
 			lastErr = fmt.Errorf("上游返回 %d", response.StatusCode)
 			s.logger.Warn("upstream_request_failed", "request_id", input.RequestID, "account_id", credential.ID, "provider", credential.Provider, "status", response.StatusCode, "upstream_code", lastFailure.UpstreamCode, "account_scoped", lastFailure.AccountScoped)
+			if releasedFreeQuotaPin && input.ForcedAccountID == 0 && ownership != nil {
+				s.logger.Warn("pinned_account_quota_exhausted_failover", "request_id", input.RequestID, "account_id", credential.ID)
+				ownership = releasePinnedOwnership(s, &input, ownership, excluded, &qualityCrossAccountReplay, &attemptPolicy)
+			}
 			if shouldStopForNonAccountFingerprint(failureFingerprints, lastFailure) {
 				break
 			}
@@ -1854,12 +1863,29 @@ attemptLoop:
 	record.Attempts = failureAttempts.snapshot()
 	record.CreatedAt = time.Now().UTC()
 	applyAuditEgress(&record, egressTrace, route.Provider)
-	persistCtx, cancel := context.WithTimeout(context.Background(), finalizationTimeout)
-	defer cancel()
-	if err := s.audits.Create(persistCtx, record); err != nil {
-		s.logger.Error("request_usage_write_failed", "event_id", record.EventID, "request_id", input.RequestID, "error", err)
+	if !omitQualityProbeCoolingAudit(ctx, lastErr) {
+		persistCtx, cancel := context.WithTimeout(context.Background(), finalizationTimeout)
+		defer cancel()
+		if err := s.audits.Create(persistCtx, record); err != nil {
+			s.logger.Error("request_usage_write_failed", "event_id", record.EventID, "request_id", input.RequestID, "error", err)
+		}
 	}
 	return nil, fmt.Errorf("%w: %w", ErrNoAvailableAccount, lastErr)
+}
+
+// omitQualityProbeCoolingAudit drops the request audit when a quality probe
+// is refused locally because the pinned account is still cooling or waiting
+// for quota recovery. The probe still fails, and ordinary client 429s
+// continue to be recorded.
+func omitQualityProbeCoolingAudit(ctx context.Context, err error) bool {
+	if !infraegress.QualityProbeFromContext(ctx) {
+		return false
+	}
+	var unavailable *SelectionUnavailableError
+	if !errors.As(err, &unavailable) || unavailable == nil {
+		return false
+	}
+	return unavailable.Reason == SelectionCooling || unavailable.Reason == SelectionQuotaExhausted
 }
 
 func isUpstreamStreamFailure(errorCode string) bool {
@@ -2209,6 +2235,41 @@ func (b *finalizingBody) Close() error {
 		b.finalize()
 	}
 	return err
+}
+
+// pinnedSelectionAllowsPoolFailover is the stored-response pin exception:
+// a previous_response_id must stay on account A while A can still serve the
+// request, but free-quota / cooling misses may rotate to the remaining pool.
+func pinnedSelectionAllowsPoolFailover(err error) bool {
+	var unavailable *SelectionUnavailableError
+	if !errors.As(err, &unavailable) {
+		return false
+	}
+	switch unavailable.Reason {
+	case SelectionQuotaExhausted, SelectionCooling, SelectionModelCooling:
+		return true
+	default:
+		return false
+	}
+}
+
+// releasePinnedOwnership drops the in-request stored-response pin so the
+// attempt loop can select from the account pool. Hosted-tool replay safety
+// still applies via canReplayQualityHoldAcrossAccounts.
+func releasePinnedOwnership(s *Service, input *Input, ownership *inferencedomain.ResponseOwnership, excluded map[uint64]bool, qualityCrossAccountReplay *bool, attemptPolicy *routingAttemptPolicy) *inferencedomain.ResponseOwnership {
+	if ownership != nil && excluded != nil {
+		excluded[ownership.AccountID] = true
+	}
+	if input != nil {
+		input.PreviousResponseID = ""
+	}
+	if qualityCrossAccountReplay != nil && input != nil {
+		*qualityCrossAccountReplay = canReplayQualityHoldAcrossAccounts(*input, nil)
+	}
+	if attemptPolicy != nil && s != nil && input != nil {
+		*attemptPolicy = newRequestRoutingAttemptPolicy(int(s.maxAttempts.Load()), input.ForcedAccountID != 0)
+	}
+	return nil
 }
 
 // shouldStopForNonAccountFingerprint 仅对非账号归因故障累计指纹并在达到阈值后停止换号。

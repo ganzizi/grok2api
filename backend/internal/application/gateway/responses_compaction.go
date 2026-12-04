@@ -99,6 +99,36 @@ func looksLikeCompactionPrompt(text string) bool {
 		strings.Contains(text, grokBuildCompactionSummaryMarker)
 }
 
+// isClientTUICompactionRequest matches only the canonical Grok TUI
+// system-generated compaction prompt. The Responses path uses it as a
+// body-level safety net; the structured Grok Build prompt still requires the
+// trusted classifier so a missing wiring bug cannot silently deliver a
+// degraded summary.
+func isClientTUICompactionRequest(body []byte) bool {
+	var payload struct {
+		Input    []json.RawMessage `json:"input"`
+		Messages []json.RawMessage `json:"messages"`
+	}
+	if json.Unmarshal(body, &payload) != nil {
+		return false
+	}
+	return lastItemHasClientCompactionMarker(payload.Input) || lastItemHasClientCompactionMarker(payload.Messages)
+}
+
+func lastItemHasClientCompactionMarker(items []json.RawMessage) bool {
+	if len(items) == 0 {
+		return false
+	}
+	var item struct {
+		Role    string          `json:"role"`
+		Content json.RawMessage `json:"content"`
+	}
+	if json.Unmarshal(items[len(items)-1], &item) != nil || !strings.EqualFold(strings.TrimSpace(item.Role), "user") {
+		return false
+	}
+	return strings.Contains(extractContentText(item.Content), clientCompactionPromptMarker)
+}
+
 func extractContentText(raw json.RawMessage) string {
 	if len(raw) == 0 {
 		return ""

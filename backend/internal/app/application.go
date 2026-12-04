@@ -217,6 +217,7 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (*Applicat
 	}, cipher)
 	cliAdapter.SetLogger(logger)
 	cliAdapter.SetEgress(egressManager)
+	cliAdapter.SetOAuthPool(infraegress.NewOAuthPool(egressRepo, cipher))
 	cliAdapter.SetVideoUploadIssuer(mediaService)
 	reasoningReplay := reasoningreplay.New(reasoningReplayStore, reasoningreplay.Config{
 		Enabled: cfg.Routing.ReasoningReplayEnabled,
@@ -315,6 +316,7 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (*Applicat
 	egressService.ConfigureAutoAssignBounds(cfg.Routing.AutoAssignMaxNodeShare, cfg.Routing.AutoAssignMaxMigrationShare)
 	egressService.SetClearanceManager(egressManager)
 	egressService.SetNodeProber(egressManager)
+	egressService.SetBuildOAuthProber(infraegress.ProbeAuthXAI)
 	egressService.SetOperationsConfigInvalidator(egressManager)
 	egressManager.SetFailureProber(egressService.TestNode)
 	clientKeyService := clientkeyapp.NewService(clientKeyRepo, rateLimiter, concurrency, cfg.ClientKeyDefaults.RPMLimit, cfg.ClientKeyDefaults.MaxConcurrent, cipher)

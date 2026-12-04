@@ -364,6 +364,9 @@ type Selector struct {
 	leaseWakeMu            sync.Mutex
 	leaseWake              chan struct{}
 	lastSelectedAt         map[uint64]time.Time
+	// lastSelectionAt keeps fair-share timestamps strictly increasing even on
+	// platforms with coarse clocks, so equal-time ties do not pin one account.
+	lastSelectionAt time.Time
 	// nodeLoads spreads accounts across egress IPs; guarded by selectionMu.
 	nodeLoads              map[uint64]*nodeLoad
 	lastSuccessAt          map[uint64]time.Time
@@ -2190,6 +2193,10 @@ func (s *Selector) claimAccountSlotTracked(ctx context.Context, value account.Cr
 	}
 	s.selectionMu.Lock()
 	selectedAt := time.Now().UTC()
+	if !selectedAt.After(s.lastSelectionAt) {
+		selectedAt = s.lastSelectionAt.Add(time.Nanosecond)
+	}
+	s.lastSelectionAt = selectedAt
 	s.lastSelectedAt[value.ID] = selectedAt
 	load := s.nodeLoadLocked(value.EgressNodeID)
 	if load != nil {
