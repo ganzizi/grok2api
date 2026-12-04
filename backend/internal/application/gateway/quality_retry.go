@@ -71,9 +71,8 @@ type QualityRetryRuntime struct {
 	HardTPS                         float64
 	MinGenerationMS                 int64
 	FailClosed                      bool
-	// MissingThinkingObservation counts delivered zero-reasoning final
-	// answers per account before cooling it; this keeps incidental final
-	// answers from being mistaken for a degraded account
+	// MissingThinkingObservation controls when a repeated zero-reasoning
+	// final answer is logged for observation; it never cools the account
 	MissingThinkingObservation       int
 	MissingThinkingObservationWindow time.Duration
 }
@@ -707,26 +706,26 @@ func qualityDeliveredZeroReasoningFinal(sig QualityStreamSignals) bool {
 }
 
 // noteZeroReasoningFinal records a delivered final answer that had no
-// reasoning. One answer is not evidence of a degraded account; repeated
-// observations inside the window trigger the existing cooldown
-func (s *Service) noteZeroReasoningFinal(ctx context.Context, requestID string, credential accountdomain.Credential, cfg QualityRetryRuntime, sig QualityStreamSignals) {
+// reasoning. Final answers may legitimately skip thinking, so this is
+// observation only: the account is never cooled from this path
+func (s *Service) noteZeroReasoningFinal(requestID string, credential accountdomain.Credential, cfg QualityRetryRuntime, sig QualityStreamSignals) {
 	if !qualityDeliveredZeroReasoningFinal(sig) {
 		return
 	}
-	count, cool := s.observeMissingThinking(credential.ID, cfg)
-	if cool {
-		s.applyMissingThinkingPenalty(ctx, requestID, credential, cfg.AccountCooldown, cfg.AutoDisable)
+	count := s.observeZeroReasoningFinal(credential.ID, cfg)
+	if count == cfg.MissingThinkingObservation {
+		s.logger.Warn("quality_zero_reasoning_repeated", "request_id", requestID, "account_id", credential.ID, "observation", count)
 		return
 	}
 	s.logger.Debug("quality_zero_reasoning_final", "request_id", requestID, "account_id", credential.ID, "observation", count)
 }
 
-// observeMissingThinking counts delivered zero-reasoning final answers per
-// account. A single final answer is not evidence of a degraded account; only
-// repeated observations inside the window trigger the existing cooldown
-func (s *Service) observeMissingThinking(accountID uint64, cfg QualityRetryRuntime) (int, bool) {
+// observeZeroReasoningFinal counts delivered zero-reasoning final answers per
+// account inside the observation window. It is observation only; the count is
+// used for logging, never for cooling
+func (s *Service) observeZeroReasoningFinal(accountID uint64, cfg QualityRetryRuntime) int {
 	if s == nil || accountID == 0 || cfg.MissingThinkingObservation <= 0 {
-		return 0, false
+		return 0
 	}
 	now := time.Now()
 	s.qualityObservationMu.Lock()
@@ -747,12 +746,8 @@ func (s *Service) observeMissingThinking(accountID uint64, cfg QualityRetryRunti
 		state = qualityObservationState{windowStart: now}
 	}
 	state.count++
-	if state.count >= cfg.MissingThinkingObservation {
-		delete(s.qualityObservations, accountID)
-		return state.count, true
-	}
 	s.qualityObservations[accountID] = state
-	return state.count, false
+	return state.count
 }
 
 func (s *Service) applyMissingThinkingPenalty(ctx context.Context, requestID string, credential accountdomain.Credential, cooldown time.Duration, autoDisable bool) {

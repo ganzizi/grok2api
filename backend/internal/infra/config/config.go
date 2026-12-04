@@ -314,7 +314,7 @@ type QualityGuardRequestRetryConfig struct {
 	HedgeDelay Duration `yaml:"hedgeDelay"`
 	// HedgeMaxConcurrent 单请求分时并发的最大同时在飞账号数，默认 2。
 	HedgeMaxConcurrent int `yaml:"hedgeMaxConcurrent"`
-	// MissingThinkingObservation 是同一账号在窗口内累计多少次“零推理收尾”才冷却，默认 3。
+	// MissingThinkingObservation 是同一账号在窗口内累计多少次“零推理收尾”触发观察告警，默认 3，不冷却账号。
 	MissingThinkingObservation int `yaml:"missingThinkingObservation"`
 	// MissingThinkingObservationWindow 是零推理收尾观察窗口，默认 30m。
 	MissingThinkingObservationWindow Duration `yaml:"missingThinkingObservationWindow"`

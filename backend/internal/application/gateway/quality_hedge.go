@@ -902,7 +902,7 @@ handleHedgeResponse:
 	response.Body = replay
 
 	if verdict == QualityDeliver {
-		s.noteZeroReasoningFinal(context.Background(), p.input.RequestID, credential, p.holdCfg, peekDiag.Signals)
+		s.noteZeroReasoningFinal(p.input.RequestID, credential, p.holdCfg, peekDiag.Signals)
 		if diagnostic := response.RecoveredPrimaryFailure; diagnostic != nil {
 			recoveredFailure := newHTTPUpstreamFailure(diagnostic.StatusCode, diagnostic.Body, credential.ID, credential.Name)
 			if recoveredFailure.AccountBlocked || (credential.Provider == accountdomain.ProviderBuild && s.shouldInvalidateBuildForbidden(recoveredFailure)) {

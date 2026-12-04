@@ -2335,24 +2335,34 @@ func TestQualityToolResultFinalRequest(t *testing.T) {
 	}
 }
 
-func TestObserveMissingThinkingUsesThreshold(t *testing.T) {
+func TestObserveZeroReasoningFinalCount(t *testing.T) {
 	t.Parallel()
 	service := NewService(nil, nil, nil, nil, nil, nil, nil, 1)
 	cfg := normalizeQualityRetry(QualityRetryRuntime{
 		MissingThinkingObservation: 3, MissingThinkingObservationWindow: time.Minute,
 	})
-	for want := 1; want <= 2; want++ {
-		count, cool := service.observeMissingThinking(42, cfg)
-		if cool || count != want {
-			t.Fatalf("observation %d = (%d, %v), want (%d, false)", want, count, cool, want)
+	for want := 1; want <= 4; want++ {
+		if count := service.observeZeroReasoningFinal(42, cfg); count != want {
+			t.Fatalf("observation %d = %d, want %d", want, count, want)
 		}
 	}
-	count, cool := service.observeMissingThinking(42, cfg)
-	if !cool || count != 3 {
-		t.Fatalf("threshold observation = (%d, %v), want (3, true)", count, cool)
+	if count := service.observeZeroReasoningFinal(43, cfg); count != 1 {
+		t.Fatalf("other account observation = %d, want 1", count)
 	}
-	if count, cool := service.observeMissingThinking(43, cfg); cool || count != 1 {
-		t.Fatalf("other account observation = (%d, %v), want (1, false)", count, cool)
+}
+
+func TestNoteZeroReasoningFinalDoesNotCoolAccount(t *testing.T) {
+	t.Parallel()
+	service := NewService(nil, nil, nil, nil, nil, nil, nil, 1)
+	cfg := normalizeQualityRetry(QualityRetryRuntime{
+		MissingThinkingObservation: 3, MissingThinkingObservationWindow: time.Minute,
+	})
+	sig := QualityStreamSignals{
+		ZeroReasoningFinal: true, Completed: true, Terminal: true, VisibleTokens: 124,
+	}
+	for i := 0; i < 4; i++ {
+		// A nil selector would panic if this path applied the cooldown penalty.
+		service.noteZeroReasoningFinal("req-observe", accountdomain.Credential{ID: 42}, cfg, sig)
 	}
 }
 

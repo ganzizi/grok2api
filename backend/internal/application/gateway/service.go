@@ -1749,7 +1749,7 @@ attemptLoop:
 				}
 				commit := CommitQualityHold(verdict, qualityAccountAttempts-1, holdCfg.MaxAttempts, hasNextAccount, holdCfg.OnExhausted)
 				if verdict == QualityDeliver {
-					s.noteZeroReasoningFinal(ctx, input.RequestID, credential, holdCfg, peekDiag.Signals)
+					s.noteZeroReasoningFinal(input.RequestID, credential, holdCfg, peekDiag.Signals)
 				}
 				if verdict == QualityWithhold {
 					s.applyMissingThinkingPenalty(ctx, input.RequestID, credential, holdCfg.AccountCooldown, holdCfg.AutoDisable)
