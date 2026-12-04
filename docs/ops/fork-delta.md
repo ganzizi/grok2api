@@ -161,6 +161,8 @@ upstream  https://github.com/chenyme/grok2api.git
 child     https://github.com/lij768423-svg/grok2api.git
 ```
 
-未点名不要 push `child`。线上源码目录 `/opt/ganzizi-grok2api-15353/source`，`auto-update.sh` 每小时整点只快进 `origin/main` 并拉取 GHCR 镜像。严禁在 49 服务器上 `docker compose build` 或任何本地镜像构建；2 核 2G 会被编译打满并重启。镜像只能由 GitHub Actions 的 `ghcr-image.yml` 构建并推到 `ghcr.io/ganzizi/grok2api`，服务器只 `docker pull` 后 `--no-build` 切换。本机 stash `wip: sse stream keepalive before sync to live 3d0c444` 不要随便 pop。
+未点名不要 push `child`。线上源码目录 `/opt/ganzizi-grok2api-15353/source`，`auto-update.sh` 每小时整点只快进 `origin/main` 并拉取公开镜像 `ghcr.io/ganzizi/grok2api-build:latest`。镜像由独立公开构建仓库 [`ganzizi/grok2api-build`](https://github.com/ganzizi/grok2api-build) 从本 fork 的 `main` 检出后构建，先跑后端 `go test ./...` / `go vet ./...`，再跑前端 `pnpm lint` / `pnpm build`，最后推送带 revision label 的 linux/amd64 镜像。fork 自身 Actions 被 GitHub 平台禁用时，不要回退到服务器编译或本机手工传镜像；修构建仓库工作流即可。服务器只 `docker pull` 后 `--no-build` 切换，本次健康等待已保留 30 分钟上限。本机 stash `wip: sse stream keepalive before sync to live 3d0c444` 不要随便 pop。
+
+Web Imagine 额度刷新依赖 resin 出口池；resin 节点大量失败时，服务会对同一账号/模式的 `quota_refresh_failed` 重复告警做 10 分钟限流，首次仍用 warn，后续降为 debug，不改变重试和退避。Statsig 签名失败也按出口节点和路径做 10 分钟限流，避免代理池故障把 Docker 日志刷满。先看 resin 节点健康和 `general SOCKS server failure`，不要误判为网关启动失败。
 
 版本兼容由 `scripts/version-compat.sh` 负责：上游同步时从官方最新稳定 Release 校准 `VERSION`，并验证 Release tag 位于上游 `main` 历史；线上 `auto-update.sh` 在拉取前执行 `--check`，发现版本低于最新稳定 Release 时直接失败，禁止带旧版本继续部署，也禁止因此改到服务器上构建。
