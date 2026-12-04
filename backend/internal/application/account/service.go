@@ -3694,7 +3694,7 @@ func (s *Service) runQuotaRefresh(parent context.Context, request quotaRefreshRe
 				// account behind it waits for the shared cool-down.
 				s.logger.Debug("quota_refresh_egress_blocked", "account_id", request.accountID, "mode", refreshMode, "retry_after", provider.ErrorRetryAfter(refreshErr))
 			} else if refreshErr != nil && !errors.Is(refreshErr, context.Canceled) {
-				warnKey := strconv.FormatUint(request.accountID, 10) + ":" + refreshMode
+				warnKey := refreshMode + ":" + fmt.Sprintf("%T", refreshErr)
 				if s.shouldWarnQuotaRefresh(warnKey) {
 					s.logger.Warn("quota_refresh_failed", "account_id", request.accountID, "mode", refreshMode, "error", refreshErr)
 				} else {
@@ -3773,9 +3773,9 @@ func (s *Service) runQuotaRefresh(parent context.Context, request quotaRefreshRe
 	}
 }
 
-// shouldWarnQuotaRefresh rate-limits repeated same-account warnings so an
-// unhealthy egress pool cannot flood logs; the first failure stays visible and
-// the rest remain at debug level
+// shouldWarnQuotaRefresh rate-limits repeated warnings for the same refresh
+// mode and error type so an unhealthy egress pool cannot flood logs; the first
+// failure stays visible and the rest remain at debug level
 func (s *Service) shouldWarnQuotaRefresh(key string) bool {
 	now := s.now().UTC()
 	s.quotaRefreshWarnMu.Lock()
