@@ -26,24 +26,20 @@ const (
 	defaultQualityMinOutput                = int64(8)
 	defaultMinEncryptedBytes               = 256
 	defaultEncryptedBytesPerReasoningToken = 4
-	defaultBurstFlushMS                    = int64(1000)
-	defaultBurstMaxVisible                 = int64(32)
 	defaultBurstMinReasoning               = int64(80)
-	// Fake encrypted thinking dumps the whole visible answer after a long
-	// wait. Audit TPS is rewritten against full duration (looks like 60–120
-	// tok/s) but first-token ≈ duration. Catch flush windows up to 2s so
-	// 1.8s / 1962-token dumps are withheld too.
-	defaultFakeEncFlushMS = int64(2000)
-	// Cipher-only "thinking" that is already dumping this much visible text
-	// with usage.reasoning_tokens=0 is the 128k status-loop drool, not a
-	// real encrypted thinking stream.
-	defaultCipherDroolVisible        = int64(1024)
-	defaultMissingThinkingCooldown   = 12 * time.Hour
-	lastErrorMissingThinking         = accountdomain.LastErrorMissingThinking
-	lastErrorMissingThinkingDisabled = accountdomain.LastErrorMissingThinkingDisabled
+	// 短窗爆吐检测阈值：用于拦截 2s 内高推理占比爆吐及极短正文虚报大推理账单的降智响应。
+	defaultFakeEncFlushMS                = int64(2000)
+	defaultMissingThinkingCooldown       = 12 * time.Hour
+	defaultHealthyThinkingClearThreshold = 3
+	lastErrorMissingThinking             = accountdomain.LastErrorMissingThinking
+	lastErrorMissingThinkingDisabled     = accountdomain.LastErrorMissingThinkingDisabled
 	// An empty stream that idles while held is treated as an account-quality
 	// failure: the request can still rotate before any bytes reach the client.
 	qualityIdleAccountCooldown = 15 * time.Minute
+	// 分时并发默认参数与全局后台影子质检并发上限。
+	defaultQualityHedgeDelay           = 8 * time.Second
+	defaultQualityHedgeMaxConcurrent   = 2
+	defaultQualityHedgeMaxShadowProbes = 8
 )
 
 var (
@@ -66,6 +62,9 @@ type QualityRetryRuntime struct {
 	IdleAccountCooldown             time.Duration
 	MinEncryptedBytes               int
 	EncryptedBytesPerReasoningToken int
+	HedgeEnabled                    bool
+	HedgeDelay                      time.Duration
+	HedgeMaxConcurrent              int
 	SoftTPS                         float64
 	HardTPS                         float64
 	MinGenerationMS                 int64
@@ -75,25 +74,46 @@ type QualityRetryRuntime struct {
 // QualityStreamSignals is the hold classifier input. Tests drive this
 // directly and via ObserveQualityChunk on SSE fixtures.
 type QualityStreamSignals struct {
-	HasThinking       bool
-	HasReasoningDelta bool
-	// PlaintextThinking is reasoning_text / summary deltas. Encrypted
-	// ciphertext can set HasThinking without this bit.
-	PlaintextThinking bool
+	HasThinking       bool `json:"has_thinking"`
+	HasReasoningDelta bool `json:"has_reasoning_delta"`
 	// ReasoningStarted is an empty reasoning item or the Chat SSE stub
 	// `: grok2api-reasoning-start`. That is not proof of thinking: 降智
 	// still emits the stub, then dumps visible tokens with usage 0.
-	ReasoningStarted bool
-	VisibleTokens    int64
-	ReasoningTokens  int64
-	OutputTokens     int64
-	EncryptedBytes   int
-	EncryptedFloor   int64
-	UsageReported    bool
-	FirstVisible     bool
-	VisibleFlushMS   int64
-	Terminal         bool
-	HoldExpired      bool
+	ReasoningStarted      bool  `json:"reasoning_started"`
+	HasToolCall           bool  `json:"has_tool_call"`
+	VisibleTokens         int64 `json:"visible_tokens"`
+	ReasoningTokens       int64 `json:"reasoning_tokens"`
+	OutputTokens          int64 `json:"output_tokens"`
+	EncryptedBytes        int   `json:"encrypted_bytes"`
+	EncryptedFloor        int64 `json:"encrypted_floor"`
+	UsageReported         bool  `json:"usage_reported"`
+	TerminalUsageReported bool  `json:"terminal_usage_reported,omitempty"`
+	FirstVisible          bool  `json:"first_visible"`
+	VisibleFlushMS        int64 `json:"visible_flush_ms"`
+	Terminal              bool  `json:"terminal"`
+	HoldExpired           bool  `json:"hold_expired"`
+}
+
+// QualityWithholdReason 标识流式质量闸门扣留响应的具体规则分支，用于日志与诊断定位。
+type QualityWithholdReason string
+
+const (
+	QualityWithholdNone                  QualityWithholdReason = ""
+	QualityWithholdHoldExpiredShort      QualityWithholdReason = "hold_expired_short_visible"
+	QualityWithholdFakeEncryptedBurst    QualityWithholdReason = "fake_encrypted_burst"
+	QualityWithholdPlaintextRatioBurst   QualityWithholdReason = "plaintext_ratio_burst"
+	QualityWithholdMissingThinkingStream QualityWithholdReason = "missing_thinking_stream"
+	QualityWithholdMissingThinkingTerm   QualityWithholdReason = "missing_thinking_terminal"
+	QualityWithholdMissingThinkingTool   QualityWithholdReason = "missing_thinking_tool_call"
+	QualityWithholdMissingThinkingExpire QualityWithholdReason = "missing_thinking_hold_expired"
+)
+
+// QualityPeekDiagnostic 保存质量闸门做出裁决时的协议、命中的规则原因与关键信号快照。
+type QualityPeekDiagnostic struct {
+	Protocol        string                `json:"protocol"`
+	Reason          QualityWithholdReason `json:"reason,omitempty"`
+	MinOutputTokens int64                 `json:"min_output_tokens"`
+	Signals         QualityStreamSignals  `json:"signals"`
 }
 
 // QualityVerdict is the hold decision for one upstream stream.
@@ -136,6 +156,12 @@ func normalizeQualityRetry(cfg QualityRetryRuntime) QualityRetryRuntime {
 	}
 	if cfg.EncryptedBytesPerReasoningToken <= 0 {
 		cfg.EncryptedBytesPerReasoningToken = defaultEncryptedBytesPerReasoningToken
+	}
+	if cfg.HedgeDelay <= 0 {
+		cfg.HedgeDelay = defaultQualityHedgeDelay
+	}
+	if cfg.HedgeMaxConcurrent <= 0 {
+		cfg.HedgeMaxConcurrent = defaultQualityHedgeMaxConcurrent
 	}
 	if cfg.SoftTPS <= 0 {
 		cfg.SoftTPS = audit.DefaultDegradeSoftTPS
@@ -191,6 +217,32 @@ func qualityFastFlush(sig QualityStreamSignals, limitMS int64) bool {
 	return sig.FirstVisible && sig.VisibleFlushMS >= 0 && sig.VisibleFlushMS < limitMS
 }
 
+func classifyQualityFastReasoningRatioDump(sig QualityStreamSignals) QualityWithholdReason {
+	if !sig.HasReasoningDelta {
+		return QualityWithholdNone
+	}
+	if !qualityFastFlush(sig, defaultFakeEncFlushMS) {
+		return QualityWithholdNone
+	}
+	output := sig.OutputTokens
+	if output <= 0 {
+		output = sig.VisibleTokens + sig.ReasoningTokens
+	}
+	if output <= 0 || sig.ReasoningTokens <= 0 {
+		return QualityWithholdNone
+	}
+	if sig.ReasoningTokens*5 >= output*4 {
+		return QualityWithholdPlaintextRatioBurst
+	}
+	return QualityWithholdNone
+}
+
+// ClassifyQualityHold 判定当前扣留的流式响应应继续等待、放行还是按降智扣留。
+func ClassifyQualityHold(sig QualityStreamSignals, minOutput int64) QualityVerdict {
+	verdict, _ := ClassifyQualityHoldWithReason(sig, minOutput)
+	return verdict
+}
+
 func qualityMeetsEncryptedFloor(sig QualityStreamSignals) bool {
 	if sig.EncryptedBytes <= 0 {
 		return false
@@ -202,148 +254,134 @@ func qualityMeetsEncryptedFloor(sig QualityStreamSignals) bool {
 	return int64(sig.EncryptedBytes) >= floor
 }
 
-func qualityHasDumpBill(sig QualityStreamSignals) bool {
-	return sig.ReasoningTokens >= defaultBurstMinReasoning || qualityMeetsEncryptedFloor(sig)
-}
-
-func qualityIsBurstDump(sig QualityStreamSignals, minOutput int64) bool {
-	_ = minOutput
-	if sig.PlaintextThinking {
-		return false
+// qualityToolCallHasReasoningEvidence 判断无思考明文的客户端工具调用是否具备有效推理证据：
+// 终态实报 usage 时以 reasoning_tokens > 0 为准（防止假密文搭配 0 推理漏放）；
+// 未实报终态 usage 时允许以正推理 token 或达标长度思考密文兜底；
+// 未终态但超时核验时统一仅以达标长度思考密文兜底（三协议语义一致，且不采信未终态确认的中间计数）；
+// 非终态且未超时一律返回 false（外层继续等待）。
+func qualityToolCallHasReasoningEvidence(sig QualityStreamSignals) bool {
+	if sig.Terminal {
+		if sig.ReasoningTokens > 0 {
+			return true
+		}
+		if sig.TerminalUsageReported {
+			return false
+		}
+		return qualityMeetsEncryptedFloor(sig)
 	}
-	visible := sig.VisibleTokens
-	heavyReasoning := sig.ReasoningTokens >= defaultBurstMinReasoning
-	shortVisible := visible > 0 && visible < defaultBurstMaxVisible
-	// Hold timed out, then a short greeting dumped with a large reasoning bill
-	// (TUI "你好" after 30s / 954 thinking tokens).
-	if sig.HoldExpired && shortVisible && heavyReasoning {
-		return true
-	}
-	if qualityFastFlush(sig, defaultBurstFlushMS) && qualityHasDumpBill(sig) {
-		return true
+	if sig.HoldExpired {
+		return qualityMeetsEncryptedFloor(sig)
 	}
 	return false
 }
 
-// qualityIsFakeEncryptedDump is the 18190 / 18183 dump: ciphertext or a
-// large reasoning bill, then the visible answer arrives in <2s. Visible
-// token count is not a gate — vis<8 chat dumps must also be withheld.
-func qualityIsFakeEncryptedDump(sig QualityStreamSignals, minOutput int64) bool {
-	_ = minOutput
-	if sig.PlaintextThinking {
-		return false
-	}
-	if !qualityFastFlush(sig, defaultFakeEncFlushMS) {
-		return false
-	}
-	return qualityHasDumpBill(sig)
-}
-
-// qualityIsFastReasoningRatioDump catches plaintext thinking that is still a
-// fast dump: billed reasoning is at least 80% of output and visible content
-// arrives in under two seconds.
-func qualityIsFastReasoningRatioDump(sig QualityStreamSignals) bool {
-	if !sig.PlaintextThinking || !qualityFastFlush(sig, defaultFakeEncFlushMS) {
-		return false
-	}
-	output := sig.OutputTokens
-	if output <= 0 {
-		output = sig.VisibleTokens + sig.ReasoningTokens
-	}
-	if output <= 0 || sig.ReasoningTokens <= 0 {
-		return false
-	}
-	// For non-negative integers, reasoning*5 >= output*4 is equivalent to
-	// reasoning >= ceil(output*4/5). Compute the ceiling without multiplying
-	// near the int64 limit.
-	requiredReasoning := output - output/5
-	return sig.ReasoningTokens >= requiredReasoning
-}
-
-// qualityIsCipherDrool is the 128k TUI status-loop: ciphertext met the
-// floor so HasThinking is true, but there is no plaintext reasoning and
-// usage.reasoning_tokens is still 0 while visible text is already dumping.
-func qualityIsCipherDrool(sig QualityStreamSignals, minOutput int64) bool {
+// ClassifyQualityHoldWithReason 执行「无思考明文即降智、纯工具核验推理证据、极短回复放行」规则并返回具体原因：
+//  1. 收到思考明文（HasReasoningDelta）：仅保留 2s 内高推理占比爆吐拦截，其余立即放行；
+//  2. 无思考明文时，纯客户端工具调用（或仅带极短前缀的工具调用）等待终态或超时后核验推理证据，
+//     无有效推理证据按 missing_thinking_tool_call / missing_thinking_hold_expired 扣留；
+//  3. 无思考明文且极短正文却虚报大推理账单（reasoning_tokens >= 80）直接扣留；
+//  4. 无思考明文且可见正文达到 minOutput（不再认可纯密文 encrypted_content）直接扣留；
+//  5. 复用 holdTimeout：超时仍无思考明文（含 0 输出静默、空占位或纯密文）直接扣留；
+//  6. 未超时且已结束的极短回复（0 < output < minOutput）放行，空流交由传输错误处理。
+func ClassifyQualityHoldWithReason(sig QualityStreamSignals, minOutput int64) (QualityVerdict, QualityWithholdReason) {
 	if minOutput <= 0 {
 		minOutput = defaultQualityMinOutput
 	}
-	if sig.PlaintextThinking || sig.ReasoningTokens > 0 {
-		return false
-	}
-	if sig.EncryptedBytes <= 0 {
-		return false
-	}
-	visible := sig.VisibleTokens
-	if visible >= defaultCipherDroolVisible {
-		return true
-	}
-	if sig.Terminal && visible >= minOutput {
-		return true
-	}
-	return false
-}
-
-// ClassifyQualityHold decides whether a held stream may be forwarded.
-func ClassifyQualityHold(sig QualityStreamSignals, minOutput int64) QualityVerdict {
-	if minOutput <= 0 {
-		minOutput = defaultQualityMinOutput
-	}
-	if qualityIsBurstDump(sig, minOutput) || qualityIsCipherDrool(sig, minOutput) || qualityIsFakeEncryptedDump(sig, minOutput) || qualityIsFastReasoningRatioDump(sig) {
-		return QualityWithhold
-	}
-	if sig.HasThinking {
-		if sig.PlaintextThinking {
-			return QualityDeliver
+	if sig.HasReasoningDelta {
+		if reason := classifyQualityFastReasoningRatioDump(sig); reason != QualityWithholdNone {
+			return QualityWithhold, reason
 		}
-		if !sig.FirstVisible && !sig.Terminal {
-			return QualityWait
-		}
-		// Cipher-only: do not release when encrypted_content first meets
-		// the floor. Fake dumps send the blob, then the whole answer in
-		// <2s; releasing early lets that dump bypass fake-enc. Wait until
-		// visible text has streamed for 2s, or the stream ends.
+		return QualityDeliver, QualityWithholdNone
+	}
+	if sig.HasToolCall && sig.VisibleTokens < minOutput {
+		hasEvidence := qualityToolCallHasReasoningEvidence(sig)
 		if sig.Terminal {
-			return QualityDeliver
+			if hasEvidence {
+				return QualityDeliver, QualityWithholdNone
+			}
+			return QualityWithhold, QualityWithholdMissingThinkingTool
 		}
-		if sig.VisibleTokens >= minOutput && sig.FirstVisible && sig.VisibleFlushMS >= defaultFakeEncFlushMS {
-			return QualityDeliver
+		if sig.HoldExpired {
+			if hasEvidence {
+				return QualityDeliver, QualityWithholdNone
+			}
+			return QualityWithhold, QualityWithholdMissingThinkingExpire
 		}
-		return QualityWait
+		return QualityWait, QualityWithholdNone
 	}
-	// Prefer observed/derived visible output. Total output includes reasoning
-	// tokens, which are deliberately not trusted as quality evidence above. If
-	// the stream exposed no visible count at all, retain OutputTokens as a
-	// compatibility fallback for terminal usage-only responses.
 	output := sig.VisibleTokens
-	if output <= 0 {
+	if output <= 0 && sig.Terminal && !sig.HasToolCall {
 		output = sig.OutputTokens
 	}
 	enough := output >= minOutput
-	if sig.ReasoningStarted && !sig.Terminal && !sig.HoldExpired {
-		return QualityWait
+	heavyReasoning := sig.ReasoningTokens >= defaultBurstMinReasoning
+	shortVisible := sig.VisibleTokens > 0 && sig.VisibleTokens < minOutput
+	if shortVisible && heavyReasoning {
+		if sig.HoldExpired {
+			return QualityWithhold, QualityWithholdHoldExpiredShort
+		}
+		if sig.Terminal || qualityFastFlush(sig, defaultFakeEncFlushMS) {
+			return QualityWithhold, QualityWithholdFakeEncryptedBurst
+		}
+	}
+	if enough {
+		if sig.Terminal {
+			return QualityWithhold, QualityWithholdMissingThinkingTerm
+		}
+		if sig.HoldExpired {
+			return QualityWithhold, QualityWithholdMissingThinkingExpire
+		}
+		return QualityWithhold, QualityWithholdMissingThinkingStream
+	}
+	if sig.HoldExpired {
+		return QualityWithhold, QualityWithholdMissingThinkingExpire
 	}
 	if sig.Terminal {
 		if output <= 0 {
-			return QualityWait
+			return QualityWait, QualityWithholdNone
 		}
-		if enough {
-			return QualityWithhold
-		}
-		return QualityDeliver
+		return QualityDeliver, QualityWithholdNone
 	}
-	if enough {
-		return QualityWithhold
+	return QualityWait, QualityWithholdNone
+}
+
+func qualityDiagnosticTransportError(reason QualityWithholdReason) string {
+	if reason == QualityWithholdNone {
+		return ErrorQualityDegraded
 	}
-	if sig.HoldExpired {
-		if output <= 0 {
-			return QualityWait
-		}
-		if enough {
-			return QualityWithhold
-		}
-		return QualityDeliver
+	return ErrorQualityDegraded + ": " + string(reason)
+}
+
+func marshalQualityDiagnostic(diag QualityPeekDiagnostic) []byte {
+	if diag.Protocol == "" && diag.Reason == QualityWithholdNone && diag.MinOutputTokens == 0 && diag.Signals == (QualityStreamSignals{}) {
+		return nil
 	}
-	return QualityWait
+	raw, err := json.Marshal(diag)
+	if err != nil {
+		return nil
+	}
+	return raw
+}
+
+func qualityDiagnosticLogAttrs(diag QualityPeekDiagnostic) []any {
+	sig := diag.Signals
+	return []any{
+		"reason", string(diag.Reason),
+		"protocol", diag.Protocol,
+		"min_output_tokens", diag.MinOutputTokens,
+		"has_thinking", sig.HasThinking,
+		"has_reasoning_delta", sig.HasReasoningDelta,
+		"reasoning_started", sig.ReasoningStarted,
+		"has_tool_call", sig.HasToolCall,
+		"visible_tokens", sig.VisibleTokens,
+		"reasoning_tokens", sig.ReasoningTokens,
+		"output_tokens", sig.OutputTokens,
+		"encrypted_bytes", sig.EncryptedBytes,
+		"encrypted_floor", sig.EncryptedFloor,
+		"visible_flush_ms", sig.VisibleFlushMS,
+		"hold_expired", sig.HoldExpired,
+		"terminal", sig.Terminal,
+	}
 }
 
 // qualityPeekAbortError prefers the idle-timeout cause over a plain
@@ -446,21 +484,24 @@ func shouldHoldQualityStream(input Input, ownership *inferencedomain.ResponseOwn
 		return false
 	}
 	switch operation {
-	case audit.OperationChat, audit.OperationResponses, audit.OperationMessages, audit.OperationCompaction, "":
+	case audit.OperationChat, audit.OperationResponses, audit.OperationMessages, "":
 	default:
 		return false
 	}
-	// The sidecar manages Build egress only. Keep Console streaming on its
-	// native path so the Build-specific quality policy cannot reject valid
-	// Console reasoning responses.
-	if route.Provider != accountdomain.ProviderBuild {
+	// Context compaction is a system summary operation, not a normal reasoning
+	// turn. Holding it can quarantine a healthy account for producing the
+	// expected summary without streamed reasoning. Keep both compaction forms
+	// excluded even if a caller reaches this gate without skipQualityHold.
+	if isResponsesCompactionRequest(input.Body) {
 		return false
 	}
-	// TUI always declares tools (including hosted web_search / image jobs) and
-	// follow-ups carry previous_response_id. Skipping either let 0-thinking
-	// dumps through on the common agent loop. Keep holding; the attempt loop
-	// unpins after the first missing-thinking hit. Skip only when the request
-	// explicitly disables reasoning.
+	if route.Provider != accountdomain.ProviderBuild && route.Provider != accountdomain.ProviderConsole {
+		return false
+	}
+	// TUI commonly declares tools and follow-ups carry previous_response_id.
+	// They still need quality classification, but replay safety is decided
+	// separately: detecting a degraded response must not imply that an
+	// account-bound or side-effecting request can run on another account.
 	if qualityRequestDisablesReasoning(input.Body) {
 		return false
 	}
@@ -477,6 +518,20 @@ func shouldHoldQualityStream(input Input, ownership *inferencedomain.ResponseOwn
 // on another account.
 func canReplayQualityHoldAcrossAccounts(input Input, ownership *inferencedomain.ResponseOwnership) bool {
 	return ownership == nil && !qualityRequestHasReplayUnsafeHostedTools(input.Body)
+}
+
+// shouldHedgeQualityStream 判断当前请求是否满足多账号分时并发竞速的安全准入边界。
+func shouldHedgeQualityStream(input Input, ownership *inferencedomain.ResponseOwnership, qualityHoldEnabled, qualityCrossAccountReplay bool, attemptPolicy routingAttemptPolicy, cfg QualityRetryRuntime) bool {
+	if !qualityHoldEnabled || !qualityCrossAccountReplay || !cfg.HedgeEnabled {
+		return false
+	}
+	if ownership != nil || input.ForcedAccountID != 0 || input.ForcedEgressNodeID != 0 {
+		return false
+	}
+	if cfg.HedgeMaxConcurrent < 2 || cfg.MaxAttempts < 2 {
+		return false
+	}
+	return attemptPolicy.allows(1)
 }
 
 func qualityRequestHasReplayUnsafeHostedTools(body []byte) bool {
@@ -596,16 +651,27 @@ func (s *Service) applyMissingThinkingPenalty(ctx context.Context, requestID str
 	}
 }
 
+type handoffQualityState struct {
+	peeked            bool
+	degradedDelivered bool
+	hasReasoningDelta bool
+}
+
+func classifyOutputSpeedDegraded(record audit.Record, credential accountdomain.Credential, cfg QualityRetryRuntime, forcedEgress bool) (string, float64) {
+	if record.Operation == audit.OperationCompaction || forcedEgress || credential.Provider != accountdomain.ProviderBuild || !record.Streaming || record.FirstTokenMS == nil || record.OutputTokens < cfg.MinOutputTokens || !auditRequestSucceeded(record.StatusCode, record.ErrorCode) {
+		return "", 0
+	}
+	class, tps, _ := audit.ClassifyOutputSpeed(record.OutputTokens, record.ReasoningTokens, *record.FirstTokenMS, record.DurationMS, cfg.SoftTPS, cfg.HardTPS, cfg.MinGenerationMS, cfg.FailClosed)
+	return class, tps
+}
+
 func (s *Service) applyOutputSpeedPenalty(ctx context.Context, record audit.Record, credential accountdomain.Credential, cfg QualityRetryRuntime, forcedEgress bool) error {
 	// Both explicit and TUI compaction are classified in the audit record.
 	// System summaries stay exempt from account quality penalties.
-	if record.Operation == audit.OperationCompaction {
+	if !cfg.Enabled || !cfg.AutoDisable {
 		return nil
 	}
-	if !cfg.Enabled || !cfg.AutoDisable || forcedEgress || credential.Provider != accountdomain.ProviderBuild || !record.Streaming || record.FirstTokenMS == nil || record.OutputTokens < cfg.MinOutputTokens || !auditRequestSucceeded(record.StatusCode, record.ErrorCode) {
-		return nil
-	}
-	class, tps, _ := audit.ClassifyOutputSpeed(record.OutputTokens, record.ReasoningTokens, *record.FirstTokenMS, record.DurationMS, cfg.SoftTPS, cfg.HardTPS, cfg.MinGenerationMS, cfg.FailClosed)
+	class, tps := classifyOutputSpeedDegraded(record, credential, cfg, forcedEgress)
 	if class == "" {
 		return nil
 	}
@@ -616,7 +682,44 @@ func (s *Service) applyOutputSpeedPenalty(ctx context.Context, record audit.Reco
 	return nil
 }
 
-func (s *Service) recordQualityDegraded(ctx context.Context, base audit.Record, credential accountdomain.Credential, usage Usage, startedAt time.Time, trace *infraegress.Trace, provider accountdomain.Provider) {
+// reconcileThinkingRecovery 在完整响应收尾后维护持久缺思考标记的自动恢复计数：
+// 若命中兜底降智交付或速率降智则重置计数；若确认完成一次正常思考且连续达 3 次，则自动清除持久标记。
+func (s *Service) reconcileThinkingRecovery(ctx context.Context, record audit.Record, credential accountdomain.Credential, usage Usage, qualityState handoffQualityState, cfg QualityRetryRuntime, forcedEgress bool) error {
+	if forcedEgress || record.Operation == audit.OperationCompaction {
+		return nil
+	}
+	if credential.Provider != accountdomain.ProviderBuild && credential.Provider != accountdomain.ProviderConsole {
+		return nil
+	}
+	if !auditRequestSucceeded(record.StatusCode, record.ErrorCode) {
+		return nil
+	}
+	if qualityState.degradedDelivered {
+		s.selector.resetHealthyThinkingStreak(credential.ID)
+		return nil
+	}
+	if class, _ := classifyOutputSpeedDegraded(record, credential, cfg, forcedEgress); class != "" {
+		s.selector.resetHealthyThinkingStreak(credential.ID)
+		return nil
+	}
+	hasHealthyThinking := qualityState.hasReasoningDelta
+	if usage.Reported {
+		hasHealthyThinking = usage.ReasoningTokens > 0
+	}
+	if !hasHealthyThinking {
+		return nil
+	}
+	cleared, streak, err := s.selector.recordHealthyThinking(ctx, credential)
+	if err != nil {
+		return err
+	}
+	if cleared {
+		s.logger.Info("quality_missing_thinking_cleared", "request_id", record.RequestID, "account_id", credential.ID, "consecutive_healthy", streak)
+	}
+	return nil
+}
+
+func (s *Service) recordQualityDegraded(ctx context.Context, base audit.Record, credential accountdomain.Credential, usage Usage, startedAt time.Time, trace *infraegress.Trace, provider accountdomain.Provider, attempt *audit.Attempt) {
 	record := base
 	record.EventID = newAuditEventID()
 	accountID := credential.ID
@@ -633,6 +736,11 @@ func (s *Service) recordQualityDegraded(ctx context.Context, base audit.Record, 
 	}
 	record.DurationMS = time.Since(startedAt).Milliseconds()
 	record.CreatedAt = time.Now().UTC()
+	if attempt != nil {
+		single := *attempt
+		single.Number = 1
+		record.Attempts = []audit.Attempt{single}
+	}
 	applyAuditEgress(&record, trace, provider)
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finalizationTimeout)
 	defer cancel()

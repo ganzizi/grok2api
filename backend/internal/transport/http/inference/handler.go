@@ -51,6 +51,8 @@ const (
 	responseWriteTimeout            = 30 * time.Second
 )
 
+const upstreamRequestDispositionHeader = middleware.UpstreamRequestDispositionHeader
+
 var (
 	errResponseTransferLimit    = errors.New("响应超过代理安全上限")
 	errUpstreamStreamIncomplete = errors.New("上游流在终止事件前结束")
@@ -177,13 +179,15 @@ type videoGenerationAudio struct {
 }
 
 type videoGenerationRequest struct {
-	Model           string                 `json:"model"`
-	Prompt          string                 `json:"prompt"`
-	User            *string                `json:"user"`
-	Duration        json.RawMessage        `json:"duration"`
-	AspectRatio     string                 `json:"aspect_ratio"`
-	Resolution      string                 `json:"resolution"`
-	Image           *videoGenerationImage  `json:"image"`
+	Model       string                `json:"model"`
+	Prompt      string                `json:"prompt"`
+	User        *string               `json:"user"`
+	Duration    json.RawMessage       `json:"duration"`
+	AspectRatio string                `json:"aspect_ratio"`
+	Resolution  string                `json:"resolution"`
+	Image       *videoGenerationImage `json:"image"`
+	// LastFrame pairs with Image for a first+last-frame clip (Web only).
+	LastFrame       *videoGenerationImage  `json:"last_frame"`
 	ReferenceImages []videoGenerationImage `json:"reference_images"`
 	ReferenceAudios []videoGenerationAudio `json:"reference_audios"`
 	Video           *videoGenerationImage  `json:"video"`
@@ -766,6 +770,7 @@ func (h *Handler) handleVideoCreate(c *gin.Context, operation, label string) {
 	resolution := ""
 	imageURL := ""
 	referenceURLs := []string{}
+	lastFrameURL := ""
 	referenceAudios := []string{}
 	videoURL := ""
 
@@ -823,6 +828,17 @@ func (h *Handler) handleVideoCreate(c *gin.Context, operation, label string) {
 		if imageURL != "" && (len(referenceURLs) > 0 || len(referenceAudios) > 0) {
 			writeOpenAIError(c, http.StatusBadRequest, "invalid_request", "image 不能与 reference_images/reference_audios 同时使用")
 			return
+		}
+		if request.LastFrame != nil {
+			value, ok := parseVideoImage(*request.LastFrame, "last_frame")
+			if !ok {
+				return
+			}
+			if imageURL == "" || len(referenceURLs) > 0 || len(referenceAudios) > 0 {
+				writeOpenAIError(c, http.StatusBadRequest, "invalid_request", "last_frame 需要 image，且不能与 reference_images/reference_audios 同时使用")
+				return
+			}
+			lastFrameURL = value
 		}
 		if len(referenceURLs) > mediadomain.MaxInputImages {
 			writeOpenAIError(c, http.StatusBadRequest, "invalid_request", fmt.Sprintf("reference_images 不能超过 %d 张", mediadomain.MaxInputImages))
@@ -910,7 +926,7 @@ func (h *Handler) handleVideoCreate(c *gin.Context, operation, label string) {
 		RequestID: requestID, ClientKey: clientKey, PublicModel: model,
 		Operation: op,
 		Prompt:    prompt, Duration: duration, AspectRatio: aspectRatio, Resolution: resolution,
-		ImageURL: imageURL, ReferenceURLs: referenceURLs, ReferenceAudios: referenceAudios, VideoURL: videoURL,
+		ImageURL: imageURL, LastFrameURL: lastFrameURL, ReferenceURLs: referenceURLs, ReferenceAudios: referenceAudios, VideoURL: videoURL,
 	})
 	if err != nil {
 		writeGatewayError(c, err)
@@ -1697,11 +1713,13 @@ type responseInspector struct {
 const (
 	reasoningStartSSEComment    = ": grok2api-reasoning-start"
 	reasoningEvidenceSSEComment = ": grok2api-reasoning-evidence"
+	usageOmittedSSEComment      = ": grok2api-usage-omitted"
 )
 
 var internalSSEMarkers = [][]byte{
 	[]byte(reasoningStartSSEComment + "\n\n"),
 	[]byte(reasoningEvidenceSSEComment + "\n\n"),
+	[]byte(usageOmittedSSEComment + "\n\n"),
 }
 
 func (i *responseInspector) Inspect(chunk []byte) {
@@ -2247,6 +2265,9 @@ func copyHeaders(destination, source http.Header) {
 		"connection": {}, "content-length": {}, "keep-alive": {}, "proxy-authenticate": {},
 		"proxy-authorization": {}, "set-cookie": {}, "te": {}, "trailer": {},
 		"transfer-encoding": {}, "upgrade": {}, "x-models-etag": {},
+		// This is a local provenance assertion consumed by downstream failover.
+		// An observed upstream response must never be able to mint it.
+		strings.ToLower(upstreamRequestDispositionHeader): {},
 	}
 	for _, value := range source.Values("Connection") {
 		for name := range strings.SplitSeq(value, ",") {
@@ -2292,6 +2313,9 @@ func writeImageGenerationUserError(c *gin.Context, code, param, message string) 
 }
 
 func writeGatewayError(c *gin.Context, err error) {
+	if errors.Is(err, gateway.ErrUpstreamNotSubmitted) && middleware.AbortImagePreSubmitRefusal(c) {
+		return
+	}
 	status, code := http.StatusBadGateway, "upstream_unavailable"
 	message := "上游服务暂不可用"
 	var upstreamFailure *gateway.UpstreamFailure

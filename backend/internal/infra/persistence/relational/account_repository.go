@@ -56,7 +56,7 @@ const (
 	accountRecoveryPredicate                  = `EXISTS (SELECT 1 FROM account_quota_recovery recovery WHERE recovery.account_id = provider_accounts.id AND recovery.status IN ('exhausted', 'probing'))`
 	providerQuotaExhaustedPredicate           = `((provider_accounts.provider = 'grok_web' AND ((EXISTS (SELECT 1 FROM account_quota_windows quota WHERE quota.account_id = provider_accounts.id AND quota.mode = 'weekly') AND NOT EXISTS (SELECT 1 FROM account_quota_windows quota WHERE quota.account_id = provider_accounts.id AND quota.mode = 'weekly' AND quota.remaining > 0)) OR (NOT EXISTS (SELECT 1 FROM account_quota_windows quota WHERE quota.account_id = provider_accounts.id AND quota.mode = 'weekly') AND EXISTS (SELECT 1 FROM account_quota_windows quota WHERE quota.account_id = provider_accounts.id) AND NOT EXISTS (SELECT 1 FROM account_quota_windows quota WHERE quota.account_id = provider_accounts.id AND quota.remaining > 0)))) OR (provider_accounts.provider = 'grok_console' AND EXISTS (SELECT 1 FROM account_quota_windows quota WHERE quota.account_id = provider_accounts.id AND quota.mode = 'console') AND NOT EXISTS (SELECT 1 FROM account_quota_windows quota WHERE quota.account_id = provider_accounts.id AND quota.mode = 'console' AND quota.remaining > 0)))`
 	accountTypeSortExpression                 = `CASE WHEN provider_accounts.provider = 'grok_web' THEN COALESCE((SELECT profile.tier FROM web_account_profiles profile WHERE profile.account_id = provider_accounts.id), 'auto') WHEN ` + accountBuildSuperPredicate + ` THEN 'paid' WHEN ` + accountFreeSignalPredicate + ` THEN 'free' ELSE 'unknown' END`
-	accountStatusSortExpression               = `CASE WHEN provider_accounts.enabled = FALSE THEN 4 WHEN provider_accounts.auth_status = 'reauthRequired' THEN 5 WHEN EXISTS (SELECT 1 FROM account_quota_recovery recovery WHERE recovery.account_id = provider_accounts.id AND recovery.status = 'probing') THEN 3 WHEN EXISTS (SELECT 1 FROM account_quota_recovery recovery WHERE recovery.account_id = provider_accounts.id AND recovery.status = 'exhausted') OR ` + providerQuotaExhaustedPredicate + ` THEN 2 WHEN provider_accounts.cooldown_until > CURRENT_TIMESTAMP THEN 1 ELSE 0 END`
+	accountStatusSortExpression               = `CASE WHEN provider_accounts.enabled = FALSE THEN 4 WHEN provider_accounts.auth_status = 'reauthRequired' THEN 5 WHEN EXISTS (SELECT 1 FROM account_quota_recovery recovery WHERE recovery.account_id = provider_accounts.id AND recovery.status = 'probing') THEN 3 WHEN EXISTS (SELECT 1 FROM account_quota_recovery recovery WHERE recovery.account_id = provider_accounts.id AND recovery.status = 'exhausted') OR ` + providerQuotaExhaustedPredicate + ` THEN 2 WHEN provider_accounts.cooldown_until > CURRENT_TIMESTAMP OR ` + accountCurrentQualityLeasePredicate + ` THEN 1 ELSE 0 END`
 	accountUnclassifiedRefreshReauthPredicate = `NOT EXISTS (SELECT 1 FROM account_credentials credential WHERE credential.account_id = provider_accounts.id AND credential.refresh_permanent = FALSE AND credential.refresh_unclassified_auth_failures > 0)`
 	missingConsoleAccountPredicate            = `NOT EXISTS (SELECT 1 FROM provider_accounts AS console_account WHERE console_account.provider = ? AND console_account.source_key = ('console-' || provider_accounts.source_key))`
 )
@@ -89,6 +89,21 @@ func (r *AccountRepository) List(ctx context.Context, input repository.AccountLi
 		query = query.Where("EXISTS (SELECT 1 FROM web_account_profiles profile WHERE profile.account_id = provider_accounts.id AND profile.tier = ?)", input.Filter.QuotaType)
 	}
 	query = applyAccountStatusFilter(query, input.Filter.Status, input.Filter.Now)
+	switch input.Filter.Quality {
+	case "marked":
+		query = query.Where("last_error IN ? OR "+accountActiveQualityLeasePredicate+" OR EXISTS (?)", []string{account.LastErrorMissingThinking, account.LastErrorMissingThinkingDisabled}, input.Filter.Now, r.accountDegradeHistoryQuery(ctx, input.Filter))
+	case "quarantined":
+		query = query.Where(accountActiveQualityLeasePredicate, input.Filter.Now)
+	case "none":
+		query = query.Where("last_error IS NULL OR last_error NOT IN ?", []string{account.LastErrorMissingThinking, account.LastErrorMissingThinkingDisabled})
+		query = query.Where("NOT "+accountActiveQualityLeasePredicate, input.Filter.Now)
+		query = query.Where("NOT EXISTS (?)", r.accountDegradeHistoryQuery(ctx, input.Filter))
+	case "history":
+		query = query.Where("last_error IN ? OR EXISTS (?)", []string{account.LastErrorMissingThinking, account.LastErrorMissingThinkingDisabled}, r.accountDegradeHistoryQuery(ctx, input.Filter))
+		query = query.Where("enabled = ? OR last_error IS NULL OR last_error <> ?", true, account.LastErrorMissingThinkingDisabled)
+	case "disabled":
+		query = query.Where("last_error = ? AND enabled = ?", account.LastErrorMissingThinkingDisabled, false)
+	}
 	switch input.Filter.Egress {
 	case "bound":
 		query = query.Where("egress_node_id IS NOT NULL")
@@ -352,16 +367,16 @@ func (r *AccountRepository) Summarize(ctx context.Context, now time.Time) ([]rep
 	selectFields := `
 		provider,
 		COUNT(*) AS total,
-		SUM(CASE WHEN enabled = ? AND auth_status = ? AND NOT ` + accountRecoveryPredicate + ` AND NOT ` + providerQuotaExhaustedPredicate + ` AND (cooldown_until IS NULL OR cooldown_until <= ?) THEN 1 ELSE 0 END) AS available,
-		SUM(CASE WHEN enabled = ? AND auth_status = ? AND NOT ` + accountRecoveryPredicate + ` AND NOT ` + providerQuotaExhaustedPredicate + ` AND cooldown_until > ? THEN 1 ELSE 0 END) AS cooldown,
+		SUM(CASE WHEN enabled = ? AND auth_status = ? AND NOT ` + accountRecoveryPredicate + ` AND NOT ` + providerQuotaExhaustedPredicate + ` AND (cooldown_until IS NULL OR cooldown_until <= ?) AND NOT ` + accountActiveQualityLeasePredicate + ` THEN 1 ELSE 0 END) AS available,
+		SUM(CASE WHEN enabled = ? AND auth_status = ? AND NOT ` + accountRecoveryPredicate + ` AND NOT ` + providerQuotaExhaustedPredicate + ` AND (cooldown_until > ? OR ` + accountActiveQualityLeasePredicate + `) THEN 1 ELSE 0 END) AS cooldown,
 		SUM(CASE WHEN enabled = ? AND auth_status = ? AND (EXISTS (SELECT 1 FROM account_quota_recovery recovery WHERE recovery.account_id = provider_accounts.id AND recovery.status = 'exhausted') OR ` + providerQuotaExhaustedPredicate + `) THEN 1 ELSE 0 END) AS waiting_reset,
 		SUM(CASE WHEN enabled = ? AND auth_status = ? AND EXISTS (SELECT 1 FROM account_quota_recovery recovery WHERE recovery.account_id = provider_accounts.id AND recovery.status = 'probing') THEN 1 ELSE 0 END) AS probing,
 		SUM(CASE WHEN enabled = ? THEN 1 ELSE 0 END) AS disabled,
 		SUM(CASE WHEN enabled = ? AND auth_status = ? THEN 1 ELSE 0 END) AS reauth_required`
 	err := r.db.db.WithContext(ctx).Model(&accountModel{}).Select(
 		selectFields,
-		true, account.AuthStatusActive, now,
-		true, account.AuthStatusActive, now,
+		true, account.AuthStatusActive, now, now,
+		true, account.AuthStatusActive, now, now,
 		true, account.AuthStatusActive,
 		true, account.AuthStatusActive,
 		false,
@@ -581,7 +596,7 @@ func (r *AccountRepository) getRoutingEgressLeaseBlocks(ctx context.Context, pro
 // account to use. Provider secrets deliberately stay in account_credentials
 // until a selected account is hydrated for the upstream call.
 func (r *AccountRepository) listRoutingCredentials(ctx context.Context, provider account.Provider) ([]account.Credential, error) {
-	rows, err := r.listActiveProviderAccountRows(ctx, provider, routingCredentialMetadataColumns)
+	rows, err := r.listActiveProviderAccountRows(ctx, provider, routingCredentialMetadataColumns, true)
 	if err != nil {
 		return nil, err
 	}
@@ -599,10 +614,17 @@ func (r *AccountRepository) listRoutingCredentials(ctx context.Context, provider
 // provider pools. Preload expands every parent key into an IN list and exceeds
 // SQLite's variable limit for large pools. The fixed-shape JOIN queries below
 // remain valid for both SQLite and PostgreSQL regardless of pool size.
-func (r *AccountRepository) listActiveProviderAccountRows(ctx context.Context, provider account.Provider, credentialColumns []string) ([]accountModel, error) {
+// routableOnly drops accounts pinned to a disabled or cooling egress node:
+// such accounts can only fail, and picking them blocks a healthy fallback.
+func (r *AccountRepository) listActiveProviderAccountRows(ctx context.Context, provider account.Provider, credentialColumns []string, routableOnly bool) ([]accountModel, error) {
 	var rows []accountModel
-	if err := r.db.db.WithContext(ctx).
-		Where("provider = ? AND enabled = ? AND auth_status = ?", provider, true, account.AuthStatusActive).
+	query := r.db.db.WithContext(ctx).
+		Where("provider = ? AND enabled = ? AND auth_status = ?", provider, true, account.AuthStatusActive)
+	if routableOnly {
+		query = query.Where("egress_node_id IS NULL OR EXISTS (SELECT 1 FROM egress_nodes AS node WHERE node.id = provider_accounts.egress_node_id AND node.enabled = ? AND (node.proxy_pool = ? OR node.cooldown_until IS NULL OR node.cooldown_until <= ?))",
+			true, true, time.Now().UTC())
+	}
+	if err := query.
 		Order("priority DESC, id ASC").
 		Find(&rows).Error; err != nil {
 		return nil, err
@@ -874,7 +896,7 @@ func (r *AccountRepository) listRoutingBoundAccountIDs(ctx context.Context, prov
 }
 
 func (r *AccountRepository) ListEnabled(ctx context.Context, provider account.Provider) ([]account.Credential, error) {
-	rows, err := r.listActiveProviderAccountRows(ctx, provider, nil)
+	rows, err := r.listActiveProviderAccountRows(ctx, provider, nil, false)
 	if err != nil {
 		return nil, err
 	}
@@ -1051,16 +1073,22 @@ func (r *AccountRepository) Get(ctx context.Context, id uint64) (account.Credent
 // after routing has selected it. Routing candidate queries intentionally never
 // load these encrypted columns.
 func (r *AccountRepository) GetCredentialMaterial(ctx context.Context, accountID uint64, provider account.Provider) (account.CredentialMaterial, error) {
-	var row accountCredentialModel
+	type credentialMaterialRow struct {
+		Credential    accountCredentialModel `gorm:"embedded"`
+		RoutingCohort string                 `gorm:"column:routing_cohort"`
+	}
+	var row credentialMaterialRow
 	if err := r.db.db.WithContext(ctx).
 		Table("account_credentials AS credential").
-		Select("credential.*").
+		Select("credential.*, account.routing_cohort").
 		Joins("JOIN provider_accounts AS account ON account.id = credential.account_id").
 		Where("credential.account_id = ? AND account.provider = ? AND account.enabled = TRUE AND account.auth_status = ?", accountID, provider, account.AuthStatusActive).
 		Take(&row).Error; err != nil {
 		return account.CredentialMaterial{}, mapError(err)
 	}
-	return toCredentialMaterialDomain(row, provider), nil
+	material := toCredentialMaterialDomain(row.Credential, provider)
+	material.RoutingCohort = normalizedRoutingCohort(row.RoutingCohort)
+	return material, nil
 }
 
 func (r *AccountRepository) LinkWebToBuild(ctx context.Context, webAccountID, buildAccountID uint64) error {
@@ -1431,6 +1459,9 @@ func upsertKnownAccountByIdentity(tx *gorm.DB, value account.Credential, existin
 		row.EgressNodeID = existing.EgressNodeID
 		row.EgressAssignmentMode = existing.EgressAssignmentMode
 		row.EgressAssignedAt = existing.EgressAssignedAt
+		// Routing isolation is administrator-owned. Import, re-authentication,
+		// refresh, and provider upsert may never move an existing account.
+		row.RoutingCohort = existing.RoutingCohort
 		// reauth_marked_at 与 Update 路径一致：保持 reauth 时永不被普通 upsert 改写。
 		applyReauthMarkedAtTransition(&row, *existing)
 		if err := tx.Save(&row).Error; err != nil {
@@ -1646,7 +1677,7 @@ func (r *AccountRepository) UpdateMany(ctx context.Context, providerValue accoun
 	if len(ids) == 0 {
 		return 0, nil
 	}
-	values := make(map[string]any, 4)
+	values := make(map[string]any, 5)
 	if updates.Enabled != nil {
 		values["enabled"] = *updates.Enabled
 	}
@@ -1658,6 +1689,9 @@ func (r *AccountRepository) UpdateMany(ctx context.Context, providerValue accoun
 	}
 	if updates.MinimumRemaining != nil {
 		values["minimum_remaining"] = *updates.MinimumRemaining
+	}
+	if updates.RoutingCohort != nil {
+		values["routing_cohort"] = *updates.RoutingCohort
 	}
 	if len(values) == 0 {
 		return 0, nil
@@ -1995,13 +2029,13 @@ func rejectAccountsWithMediaJobs(db *gorm.DB, ids []uint64) error {
 func applyAccountStatusFilter(query *gorm.DB, status string, now time.Time) *gorm.DB {
 	switch status {
 	case "active":
-		return query.Where("enabled = ? AND auth_status = ? AND NOT "+accountRecoveryPredicate+" AND NOT "+providerQuotaExhaustedPredicate+" AND (cooldown_until IS NULL OR cooldown_until <= ?)", true, account.AuthStatusActive, now)
+		return query.Where("enabled = ? AND auth_status = ? AND NOT "+accountRecoveryPredicate+" AND NOT "+providerQuotaExhaustedPredicate+" AND (cooldown_until IS NULL OR cooldown_until <= ?) AND NOT "+accountActiveQualityLeasePredicate, true, account.AuthStatusActive, now, now)
 	case "disabled":
 		return query.Where("enabled = ?", false)
 	case "reauthRequired":
 		return query.Where("enabled = ? AND auth_status = ?", true, account.AuthStatusReauthRequired)
 	case "cooldown":
-		return query.Where("enabled = ? AND auth_status = ? AND NOT "+accountRecoveryPredicate+" AND cooldown_until > ?", true, account.AuthStatusActive, now)
+		return query.Where("enabled = ? AND auth_status = ? AND NOT "+accountRecoveryPredicate+" AND (cooldown_until > ? OR "+accountActiveQualityLeasePredicate+")", true, account.AuthStatusActive, now, now)
 	case "waitingReset":
 		return query.Where("enabled = ? AND auth_status = ? AND (EXISTS (SELECT 1 FROM account_quota_recovery recovery WHERE recovery.account_id = provider_accounts.id AND recovery.status = 'exhausted') OR "+providerQuotaExhaustedPredicate+")", true, account.AuthStatusActive)
 	case "probing":
@@ -2268,6 +2302,50 @@ func (r *AccountRepository) UpdateHealth(ctx context.Context, id uint64, provide
 		FailureCount: failureCount, CooldownUntil: cooldownUntil, HealthMarker: account.NormalizeHealthMarker(lastError),
 	})
 	return nil
+}
+
+func (r *AccountRepository) ClearMissingThinkingStrike(ctx context.Context, id uint64, provider account.Provider) (bool, int, *time.Time, error) {
+	if id == 0 || !provider.IsValid() {
+		return false, 0, nil, repository.ErrNotFound
+	}
+	var (
+		cleared       bool
+		failureCount  int
+		cooldownUntil *time.Time
+	)
+	if err := r.db.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		result := tx.Model(&accountModel{}).
+			Where("id = ? AND provider = ? AND enabled = ? AND last_error IN ?",
+				id, provider, true, []string{account.LastErrorMissingThinking, account.LastErrorMissingThinkingDisabled}).
+			Update("last_error", "")
+		if result.Error != nil {
+			return mapError(result.Error)
+		}
+		if result.RowsAffected == 0 {
+			return nil
+		}
+		cleared = true
+		var state struct {
+			FailureCount  int
+			CooldownUntil *time.Time
+		}
+		if err := tx.Model(&accountModel{}).Select("failure_count, cooldown_until").Where("id = ? AND provider = ?", id, provider).Take(&state).Error; err != nil {
+			return mapError(err)
+		}
+		failureCount = state.FailureCount
+		cooldownUntil = state.CooldownUntil
+		return nil
+	}); err != nil {
+		return false, 0, nil, err
+	}
+	if !cleared {
+		return false, 0, nil, nil
+	}
+	r.notifyInvalidation(ctx, repository.InvalidationEvent{
+		Kind: repository.InvalidationAccountHealthChanged, Provider: provider, AccountID: id,
+		FailureCount: failureCount, CooldownUntil: cooldownUntil, HealthMarker: "",
+	})
+	return true, failureCount, cooldownUntil, nil
 }
 
 func (r *AccountRepository) TouchLastUsed(ctx context.Context, id uint64, usedAt time.Time) error {

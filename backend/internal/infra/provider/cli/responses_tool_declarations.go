@@ -3,11 +3,15 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"reflect"
 	"strings"
 )
 
 func normalizeResponsesTools(payload map[string]json.RawMessage) (*responsesToolCompatibility, error) {
+	if rawTools := payload["tools"]; len(rawTools) > 0 && strings.Contains(string(rawTools), "automation_update") {
+		slog.Info("DEBUG_RAW_AUTOMATION_TOOLS", "tools", string(rawTools))
+	}
 	compatibility := newResponsesToolCompatibility()
 	tools, hasTools, err := decodeOptionalArray(payload["tools"], "tools")
 	if err != nil {
@@ -66,6 +70,9 @@ func normalizeResponsesTools(payload map[string]json.RawMessage) (*responsesTool
 			compatibility.addWarning("parallel_tool_calls_without_tools_ignored")
 		}
 		compatibility.changed = true
+	}
+	if rawTools := payload["tools"]; len(rawTools) > 0 && strings.Contains(string(rawTools), "automation_update") {
+		slog.Info("DEBUG_NORMALIZED_AUTOMATION_TOOLS", "tools", string(rawTools))
 	}
 	if err := compatibility.normalizeToolChoice(payload, normalizedTools); err != nil {
 		return nil, err
@@ -181,7 +188,17 @@ func (c *responsesToolCompatibility) normalizeTool(raw any, namespace string, cl
 			delete(converted, "input_schema")
 			c.changed = true
 		}
-		c.applyBuildFunctionParameterCompatibility(converted, name, namespace, param+".parameters")
+		if parameters, exists := converted["parameters"]; exists {
+			normalized, changed, normalizeErr := normalizeBuildFunctionParametersRootForTool(parameters, param+".parameters", name)
+			if normalizeErr != nil {
+				return nil, normalizeErr
+			}
+			if changed {
+				converted["parameters"] = normalized
+				c.changed = true
+				c.addWarning("function_parameters_root_normalized")
+			}
+		}
 		identity := responsesToolIdentity{Kind: responsesFunctionTool, Namespace: namespace, Name: name}
 		alias := c.functionAlias(identity)
 		if alias != name {
@@ -304,99 +321,6 @@ func NormalizeBuildFunctionParametersRoot(value any, param, toolName string) (an
 	return normalizeBuildFunctionParametersRootForTool(value, param, toolName)
 }
 
-const (
-	codexAppNamespaceName    = "codex_app"
-	automationUpdateToolName = "automation_update"
-)
-
-func (c *responsesToolCompatibility) applyBuildFunctionParameterCompatibility(converted map[string]any, name, namespace, param string) {
-	if parameters, exists := converted["parameters"]; exists {
-		normalized, changed, normalizeErr := normalizeBuildFunctionParametersRootForTool(parameters, param, name)
-		if normalizeErr != nil {
-			c.simplifyBuildFunctionParameters(converted)
-			return
-		}
-		if changed {
-			converted["parameters"] = normalized
-			c.changed = true
-			c.addWarning("function_parameters_root_normalized")
-		}
-	}
-	if buildFunctionParametersNeedSimplification(name, namespace, converted["parameters"]) {
-		c.simplifyBuildFunctionParameters(converted)
-	}
-}
-
-func (c *responsesToolCompatibility) simplifyBuildFunctionParameters(converted map[string]any) {
-	converted["parameters"] = safeBuildFunctionParameters()
-	if _, exists := converted["strict"]; exists {
-		converted["strict"] = false
-	}
-	c.changed = true
-	c.addWarning("function_parameters_simplified_for_build")
-}
-
-func safeBuildFunctionParameters() map[string]any {
-	return map[string]any{
-		"type":                 "object",
-		"properties":           map[string]any{},
-		"additionalProperties": true,
-	}
-}
-
-func isCodexAppAutomationUpdate(name, namespace string) bool {
-	name = strings.TrimSpace(name)
-	namespace = strings.TrimSpace(namespace)
-	qualified := codexAppNamespaceName + "__" + automationUpdateToolName
-	if strings.EqualFold(name, qualified) {
-		return true
-	}
-	return strings.EqualFold(namespace, codexAppNamespaceName) && strings.EqualFold(name, automationUpdateToolName)
-}
-
-func buildFunctionParametersNeedSimplification(name, namespace string, parameters any) bool {
-	if isCodexAppAutomationUpdate(name, namespace) {
-		return true
-	}
-	return schemaRootUnionNeedsSimplification(parameters)
-}
-
-func schemaRootUnionNeedsSimplification(value any) bool {
-	schema, ok := value.(map[string]any)
-	if !ok {
-		return false
-	}
-	for _, keyword := range []string{"anyOf", "oneOf"} {
-		branches, ok := schema[keyword].([]any)
-		if !ok {
-			continue
-		}
-		for _, raw := range branches {
-			branch, ok := raw.(map[string]any)
-			if !ok || !schemaTypeIsObjectOnly(branch["type"]) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func schemaTypeIsObjectOnly(rawType any) bool {
-	if rawType == "object" {
-		return true
-	}
-	types, ok := rawType.([]any)
-	if !ok || len(types) == 0 {
-		return false
-	}
-	for _, value := range types {
-		if value != "object" {
-			return false
-		}
-	}
-	return true
-}
-
 // normalizeBuildFunctionParametersRoot removes root-level nullability from function schemas
 // and lifts nested root unions. Nested nullable fields remain untouched.
 func normalizeBuildFunctionParametersRoot(value any, param string) (any, bool, error) {
@@ -508,22 +432,50 @@ func (c *rootObjectLeafCollector) walk(node any, constraints []map[string]any, s
 			// represented by Build's grammar and are intentionally omitted; the
 			// whole schema is rejected below when no object leaf remains.
 			branchSchema, branchOK := branch.(map[string]any)
-			if !branchOK || isNullOnlySchema(branchSchema) {
+			if !branchOK {
 				c.changed = true
 				continue
 			}
-			branchKeyword, _, branchErr := rootUnion(branchSchema)
+			normalizedBranch, nullOnly, typeChanged := normalizeRootObjectType(branchSchema)
+			if nullOnly {
+				c.changed = true
+				continue
+			}
+			if typeChanged {
+				c.changed = true
+			}
+			branchKeyword, _, branchErr := rootUnion(normalizedBranch)
 			if branchErr != nil {
 				return invalidBuildFunctionParametersRoot(c.context)
 			}
 			// A root $ref may point to another union (for example a named
 			// Create schema). Let walk resolve it before deciding whether its
 			// leaves are object schemas.
-			if branchKeyword == "" && branchSchema["$ref"] == nil && !isObjectRootSchema(branchSchema, c.doc, nil) {
-				c.changed = true
-				continue
+			if branchKeyword == "" {
+				if ref, hasRef := normalizedBranch["$ref"].(string); hasRef {
+					resolved, resolvedOK := resolveLocalSchemaRef(c.doc, ref)
+					if !resolvedOK {
+						return invalidBuildFunctionParametersRoot(c.context)
+					}
+					resolvedBranch, resolvedNullOnly, _ := normalizeRootObjectType(resolved)
+					if resolvedNullOnly {
+						c.changed = true
+						continue
+					}
+					resolvedKeyword, _, resolvedErr := rootUnion(resolvedBranch)
+					if resolvedErr != nil {
+						return invalidBuildFunctionParametersRoot(c.context)
+					}
+					if resolvedKeyword == "" && !isObjectRootSchema(resolvedBranch, c.doc, nil) {
+						c.changed = true
+						continue
+					}
+				} else if !isObjectRootSchema(normalizedBranch, c.doc, nil) {
+					c.changed = true
+					continue
+				}
 			}
-			if err := c.walk(branch, constraints, cloneRefSeen(seen), depth+1, unionDepth+1); err != nil {
+			if err := c.walk(normalizedBranch, constraints, cloneRefSeen(seen), depth+1, unionDepth+1); err != nil {
 				return err
 			}
 		}

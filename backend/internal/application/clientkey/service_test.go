@@ -5,12 +5,15 @@ import (
 	"encoding/base64"
 	"errors"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	accountdomain "github.com/chenyme/grok2api/backend/internal/domain/account"
 	clientkeydomain "github.com/chenyme/grok2api/backend/internal/domain/clientkey"
 	"github.com/chenyme/grok2api/backend/internal/infra/persistence/relational"
+	"github.com/chenyme/grok2api/backend/internal/infra/runtime/memory"
 	"github.com/chenyme/grok2api/backend/internal/infra/security"
 	"github.com/chenyme/grok2api/backend/internal/repository"
 )
@@ -55,6 +58,121 @@ func TestCreateUsesG2AClientKeyFormat(t *testing.T) {
 	revealed, err := service.RevealSecret(ctx, created.Key.ID)
 	if err != nil || revealed != created.Secret {
 		t.Fatalf("revealed secret = %q, err = %v", revealed, err)
+	}
+}
+
+func TestConcurrencySnapshotDTOContainsOnlySafeFields(t *testing.T) {
+	snapshotType := reflect.TypeOf(ConcurrencySnapshot{})
+	want := []string{
+		"ID",
+		"Name",
+		"Prefix",
+		"RPMLimit",
+		"MaxConcurrent",
+		"KeyFingerprint",
+		"CurrentInflight",
+	}
+	if snapshotType.NumField() != len(want) {
+		t.Fatalf("snapshot fields = %d, want %d", snapshotType.NumField(), len(want))
+	}
+	for index, name := range want {
+		if actual := snapshotType.Field(index).Name; actual != name {
+			t.Fatalf("snapshot field %d = %q, want %q", index, actual, name)
+		}
+	}
+}
+
+func TestConcurrencySnapshotTracksAuthenticationLeaseLifecycle(t *testing.T) {
+	ctx := context.Background()
+	database, err := relational.OpenSQLite(ctx, filepath.Join(t.TempDir(), "client-key-snapshot-lifecycle.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if err := database.InitializeSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+	limiter := memory.NewConcurrencyLimiter()
+	service := NewService(relational.NewClientKeyRepository(database), nil, limiter, 60, 5, testCipher(t))
+	created, err := service.Create(ctx, CreateInput{
+		Name: "snapshot-lifecycle", Enabled: true, RPMUnlimited: true, MaxConcurrent: 4,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	authenticated, release, err := service.Authenticate(ctx, created.Secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if authenticated.ID != created.Key.ID {
+		t.Fatalf("authenticated key = %d, want %d", authenticated.ID, created.Key.ID)
+	}
+
+	snapshot, err := service.GetConcurrencySnapshot(ctx, created.Key.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.ID != created.Key.ID || snapshot.Name != created.Key.Name || snapshot.Prefix != created.Key.Prefix ||
+		snapshot.RPMLimit != created.Key.RPMLimit || snapshot.MaxConcurrent != created.Key.MaxConcurrent ||
+		snapshot.CurrentInflight != 1 ||
+		snapshot.KeyFingerprint != security.ClientKeyFingerprint(created.Secret) {
+		t.Fatalf("active snapshot = %#v", snapshot)
+	}
+
+	release()
+	snapshot, err = service.GetConcurrencySnapshot(ctx, created.Key.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.CurrentInflight != 0 {
+		t.Fatalf("released snapshot = %#v", snapshot)
+	}
+}
+
+func TestConcurrencySnapshotFailsClosedOnUnverifiableState(t *testing.T) {
+	ctx := context.Background()
+	database, err := relational.OpenSQLite(ctx, filepath.Join(t.TempDir(), "client-key-snapshot-fail-closed.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if err := database.InitializeSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+	keys := relational.NewClientKeyRepository(database)
+	cipher := testCipher(t)
+	created, err := NewService(keys, nil, memory.NewConcurrencyLimiter(), 60, 5, cipher).Create(
+		ctx,
+		CreateInput{Name: "snapshot-fail-closed", Enabled: true},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name    string
+		service *Service
+	}{
+		{
+			name:    "missing snapshot reader",
+			service: NewService(keys, nil, successfulConcurrencyLimiter{}, 60, 5, cipher),
+		},
+		{
+			name:    "corrupt encrypted secret",
+			service: NewService(corruptSecretClientKeyRepository{ClientKeyRepository: keys}, nil, memory.NewConcurrencyLimiter(), 60, 5, cipher),
+		},
+		{
+			name:    "negative runtime count",
+			service: NewService(keys, nil, negativeSnapshotConcurrencyLimiter{}, 60, 5, cipher),
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if _, err := test.service.GetConcurrencySnapshot(ctx, created.Key.ID); !errors.Is(err, ErrRuntimeUnavailable) {
+				t.Fatalf("snapshot error = %v, want ErrRuntimeUnavailable", err)
+			}
+		})
 	}
 }
 
@@ -319,7 +437,7 @@ func TestAccountScopePersistsAndAuthCacheInvalidatesOnChange(t *testing.T) {
 	}
 	base := relational.NewClientKeyRepository(database)
 	service := NewService(base, successfulRateLimiter{}, successfulConcurrencyLimiter{}, 60, 5, testCipher(t))
-	created, err := service.Create(ctx, CreateInput{Name: "scoped", Enabled: true, ProviderScope: clientkeydomain.ProviderScopeBuild | clientkeydomain.ProviderScopeWeb, TierScope: clientkeydomain.TierScopeFree})
+	created, err := service.Create(ctx, CreateInput{Name: "scoped", Enabled: true, ProviderScope: clientkeydomain.ProviderScopeBuild | clientkeydomain.ProviderScopeWeb, TierScope: clientkeydomain.TierScopeFree, RoutingCohort: "stress"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -328,12 +446,13 @@ func TestAccountScopePersistsAndAuthCacheInvalidatesOnChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	release()
-	if value.ProviderScope != clientkeydomain.ProviderScopeBuild|clientkeydomain.ProviderScopeWeb || value.TierScope != clientkeydomain.TierScopeFree {
+	if value.ProviderScope != clientkeydomain.ProviderScopeBuild|clientkeydomain.ProviderScopeWeb || value.TierScope != clientkeydomain.TierScopeFree || value.RoutingCohort != "stress" {
 		t.Fatalf("authenticated account scope = %+v", value.AccountScope())
 	}
 	consoleScope := clientkeydomain.ProviderScopeConsole
 	superTier := clientkeydomain.TierScopeSuper
-	if _, err := service.Update(ctx, created.Key.ID, UpdateInput{ProviderScope: &consoleScope, TierScope: &superTier}); err != nil {
+	cohort := "stress-next"
+	if _, err := service.Update(ctx, created.Key.ID, UpdateInput{ProviderScope: &consoleScope, TierScope: &superTier, RoutingCohort: &cohort}); err != nil {
 		t.Fatal(err)
 	}
 	value, release, err = service.Authenticate(ctx, created.Secret)
@@ -341,7 +460,7 @@ func TestAccountScopePersistsAndAuthCacheInvalidatesOnChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	release()
-	if value.ProviderScope != clientkeydomain.ProviderScopeConsole || value.TierScope != clientkeydomain.TierScopeSuper {
+	if value.ProviderScope != clientkeydomain.ProviderScopeConsole || value.TierScope != clientkeydomain.TierScopeSuper || value.RoutingCohort != cohort {
 		t.Fatalf("account scope after cache invalidation = %+v", value.AccountScope())
 	}
 	stored, err := base.Get(ctx, created.Key.ID)
@@ -350,6 +469,7 @@ func TestAccountScopePersistsAndAuthCacheInvalidatesOnChange(t *testing.T) {
 	}
 	stored.ProviderScope = clientkeydomain.ProviderScopeWeb
 	stored.TierScope = clientkeydomain.TierScopeFree
+	stored.RoutingCohort = "remote"
 	if _, err := base.Update(ctx, stored); err != nil {
 		t.Fatal(err)
 	}
@@ -358,7 +478,7 @@ func TestAccountScopePersistsAndAuthCacheInvalidatesOnChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	release()
-	if value.ProviderScope != clientkeydomain.ProviderScopeConsole || value.TierScope != clientkeydomain.TierScopeSuper {
+	if value.ProviderScope != clientkeydomain.ProviderScopeConsole || value.TierScope != clientkeydomain.TierScopeSuper || value.RoutingCohort != cohort {
 		t.Fatalf("cache unexpectedly changed before remote invalidation = %+v", value.AccountScope())
 	}
 	service.ApplyInvalidation(repository.InvalidationEvent{Kind: repository.InvalidationClientKeyChanged, ClientKeyID: created.Key.ID})
@@ -367,7 +487,7 @@ func TestAccountScopePersistsAndAuthCacheInvalidatesOnChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	release()
-	if value.ProviderScope != clientkeydomain.ProviderScopeWeb || value.TierScope != clientkeydomain.TierScopeFree {
+	if value.ProviderScope != clientkeydomain.ProviderScopeWeb || value.TierScope != clientkeydomain.TierScopeFree || value.RoutingCohort != "remote" {
 		t.Fatalf("account scope after remote invalidation = %+v", value.AccountScope())
 	}
 	service.ApplyInvalidation(repository.InvalidationEvent{Kind: repository.InvalidationClientKeyChanged})
@@ -381,8 +501,12 @@ func TestAccountScopePersistsAndAuthCacheInvalidatesOnChange(t *testing.T) {
 	if _, err := service.Update(ctx, created.Key.ID, UpdateInput{ProviderScope: &invalid}); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("invalid account scope error = %v", err)
 	}
+	invalidCohort := "INVALID"
+	if _, err := service.Update(ctx, created.Key.ID, UpdateInput{RoutingCohort: &invalidCohort}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("invalid routing cohort error = %v", err)
+	}
 	all, err := service.Create(ctx, CreateInput{Name: "legacy-default", Enabled: true})
-	if err != nil || all.Key.ProviderScope != clientkeydomain.ProviderScopeAll || all.Key.TierScope != clientkeydomain.TierScopeAll {
+	if err != nil || all.Key.ProviderScope != clientkeydomain.ProviderScopeAll || all.Key.TierScope != clientkeydomain.TierScopeAll || all.Key.RoutingCohort != accountdomain.DefaultRoutingCohort {
 		t.Fatalf("default account scope = %+v, err = %v", all.Key.AccountScope(), err)
 	}
 }
@@ -422,6 +546,24 @@ func (successfulConcurrencyLimiter) Acquire(context.Context, string, int) (func(
 }
 func (successfulConcurrencyLimiter) Current(context.Context, string) (int, error) { return 0, nil }
 
+type negativeSnapshotConcurrencyLimiter struct{ successfulConcurrencyLimiter }
+
+func (negativeSnapshotConcurrencyLimiter) CurrentMany(_ context.Context, keys []string) (map[string]int, error) {
+	values := make(map[string]int, len(keys))
+	for _, key := range keys {
+		values[key] = -1
+	}
+	return values, nil
+}
+
+type corruptSecretClientKeyRepository struct{ repository.ClientKeyRepository }
+
+func (r corruptSecretClientKeyRepository) Get(ctx context.Context, id uint64) (clientkeydomain.Key, error) {
+	value, err := r.ClientKeyRepository.Get(ctx, id)
+	value.EncryptedSecret = "corrupt"
+	return value, err
+}
+
 type failingClientKeyRepository struct{ repository.ClientKeyRepository }
 
 func (failingClientKeyRepository) GetByPrefix(context.Context, string) (clientkeydomain.Key, error) {
@@ -440,3 +582,4 @@ func (r *countingClientKeyRepository) GetByPrefix(ctx context.Context, prefix st
 
 var _ repository.RateLimiter = failingRateLimiter{}
 var _ repository.ConcurrencyLimiter = failingConcurrencyLimiter{}
+var _ repository.ConcurrencySnapshotReader = negativeSnapshotConcurrencyLimiter{}

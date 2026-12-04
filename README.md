@@ -13,23 +13,28 @@
 <p align="center">
   <a href="./backend/go.mod"><img alt="Go" src="https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white" /></a>
   <a href="./frontend/package.json"><img alt="React" src="https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=111827" /></a>
-  <a href="https://github.com/chenyme/grok2api/pkgs/container/grok2api"><img alt="Docker" src="https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ED?logo=docker&logoColor=white" /></a>
+  <a href="https://github.com/ohld/grok2api/pkgs/container/grok2api"><img alt="Docker" src="https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ED?logo=docker&logoColor=white" /></a>
 </p>
 
 <p align="center">
-  <a href="https://trendshift.io/repositories/19868?utm_source=repository-badge&amp;utm_medium=badge&amp;utm_campaign=badge-repository-19868" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/repositories/19868" alt="chenyme%2Fgrok2api | Trendshift" width="250" height="55"/></a>
+  Original upstream candidate source: <a href="https://github.com/chenyme/grok2api">chenyme/grok2api</a>
 </p>
 
 > [!TIP]
 > Check out [DEEIX-AI / DEEIX-Chat](https://github.com/DEEIX-AI/DEEIX-Chat), a lightweight, integrated AI platform for model routing, chat, files, tools, billing, identity, and operations.
 
 > [!NOTE]
-> **This fork (ganzizi/grok2api) includes the egress quality guard integration.** The child-compatible `qualityGuard` and Build `requestRetry` defaults are enabled in passive mode; Web and Console streaming stay on their native paths. Images are built from this repository by default; set `GROK2API_IMAGE` or `GROK2API_QG_IMAGE` to use a registry image. Fork deltas for the next upstream merge: [docs/ops/fork-delta.md](./docs/ops/fork-delta.md).
-
-> [!NOTE]
 > This project is for technical research and learning purposes only. Please comply with Grok's official terms of use and local laws when using it; otherwise, you will be solely responsible for all consequences!
 
-
+> [!IMPORTANT]
+> CheapAIAPI production uses an owned `ohld/grok2api` fork pinned by immutable
+> GHCR digest. Releases, commits, tags, and version checks from the original
+> upstream repository are candidate patch sources only. They never replace the
+> running contract automatically: useful changes are reviewed, selectively
+> cherry-picked, and must pass the fork's routing, privacy, image-capacity, and
+> production canary gates. On every upstream merge, re-run the
+> [upstream-blocker watchlist](UPSTREAM-WATCH.md) canaries and update
+> that file.
 
 ## Sponsors
 
@@ -161,15 +166,15 @@ Each Provider keeps its own credentials, quota, health, cooldown, concurrency, a
 
 ## Quick start
 
-Official images support `linux/amd64` and `linux/arm64`.
+Owned-fork images support `linux/amd64` and `linux/arm64`.
 
 ```bash
-git clone https://github.com/ganzizi/grok2api.git
+git clone https://github.com/ohld/grok2api.git
 cd grok2api
-./scripts/bootstrap-lab-config.sh
+cp config.example.yaml config.yaml
 ```
 
-Or copy `config.example.yaml` and fill secrets yourself:
+Generate secrets and place them in `config.yaml`:
 
 ```bash
 openssl rand -hex 32
@@ -186,10 +191,11 @@ bootstrapAdmin:
   password: "replace-with-a-strong-password"
 ```
 
-Start the gateway:
+Start the service:
 
 ```bash
-docker compose up -d --build
+docker compose pull
+docker compose up -d
 docker compose logs -f grok2api
 ```
 
@@ -346,6 +352,30 @@ Authorization: Bearer g2a_xxx_xxx
 
 Stored responses and compact depend on the selected Provider. The signed-in admin console provides live examples at `/docs`; Swagger is available only when `server.swaggerEnabled: true`.
 
+### Owned-fork image-capacity evidence
+
+The authenticated admin endpoint
+`GET /api/admin/v1/client-keys/{id}/image-capacity-attestation?routeId={id}`
+returns only aggregate identity counts and domain-separated set hashes for one
+explicit, enabled Web `image_pro` route and one exact client key. Other image
+quota modes, including the lite/fast route, are deliberately not attestable. Add RFC3339 `since`
+and an unguessable 24-character lowercase-hex `runMarker` together to report successful image coverage;
+matching requests must use `X-Request-ID: {runMarker}:{providerCallUUID}`. Account
+IDs, names, emails, request IDs, and raw audits are never returned.
+
+Both eligible and successful identity sets use SHA-256 over the NUL-terminated
+sequence `grok2api-image-identity-set-v1`, followed by sorted unique nonzero
+decimal identity IDs. Route topology uses the same encoding with domain
+`grok2api-image-route-topology-v1`, then route ID, external public ID, upstream
+model, capability, literal `true`, and sorted unique nonzero bound identity IDs.
+Coverage is the closed timestamp interval `[since, observedAt]`.
+
+Release images inject `SourceCommit` through the Docker `SOURCE_COMMIT` build
+argument; the build derives its fingerprint from that commit and `VERSION`.
+The deployment must set `GROK2API_RUNTIME_IMAGE_DIGEST` to the exact
+`sha256:...` image digest it runs. Missing or malformed build/runtime evidence
+makes the endpoint return `503` rather than infer an identity.
+
 `/v1/audio/transcriptions` supports `json` (default), `verbose_json`, and `text`. Video edit/extension routes must resolve to Console `grok-imagine-video`; custom public model names remain supported. Monetary billing is applied only when the gateway can reliably measure the official pricing unit: TTS is reserved and settled from its input character count, while REST and streaming STT are settled from the actual audio duration returned by a successful response. Because STT duration is known only after completion, concurrent requests may briefly take a billing-limited key beyond its spend limit. Realtime, video edits/extensions, and custom routes without a recognized official price are currently audited as unpriced; they remain callable and do not consume the spend limit.
 
 Client keys support model allowlists and optional RPM, concurrency, spend, and expiry limits.
@@ -374,13 +404,14 @@ Egress nodes are scoped to Build, Web, Console, or Web assets. The admin console
 - Fallback per scope: none, direct, or a fixed node
 - Proxy-pool mode without global cooldown after one connection failure
 - Immediate recovery probes after fixed-proxy transport failures, with per-node coalescing and bounded waiting for fast retry
-- [Egress Quality Guard](./tools/egress-quality-guard/README.md) for per-node probes, quarantine, and recovery; it starts with the normal `docker compose up -d` flow
+- Optional [Egress Quality Guard](./tools/egress-quality-guard/README.md) for active per-node model probes, guarded quarantine, and recovery; enable it with the built-in `quality-guard` Compose profile
 - Nodes whose proxy username contains `{account}` are treated as lease-scoped: a passive anomaly temporarily removes only the audited account lease, then recovery pins the probe to that same account and node. An unhealthy probe renews the hold; an expired hold no longer blocks routing if the sidecar is unavailable, so stale guard state cannot strand an account indefinitely. The shared node is never disabled and the rendered proxy identity is never exposed. Ordinary fixed sticky sessions can still be managed as separate nodes
-- Give each sticky session its own fixed node (`proxyPool=false`). Do not merge several stickies into one node, or the guard can only quarantine the whole group
 
 Hysteria and TUIC are not supported yet. FlareSolverr accepts only HTTP/SOCKS proxy URLs, so automatic clearance refresh cannot use a tunnel share URL directly.
 
-`config.example.yaml` includes the qualityGuard settings enabled by default for Build. The main service creates and reuses a non-exportable system probe identity automatically:
+To enable the guard, add a `qualityGuard` section to `config.yaml`, then start
+the profile. The main service creates and reuses a non-exportable system probe
+identity automatically:
 
 ```yaml
 qualityGuard:
@@ -402,19 +433,22 @@ qualityGuard:
     idleAccountCooldown: 15m
 ```
 
-`requestRetry` runs on the gateway request path and is independent of the sidecar. It is enabled by default for Build only, because the sidecar manages Build egress; Web and Console requests remain outside this Build-specific quality policy. A Build thinking-model stream with enough visible output and no streamed reasoning is **not delivered**; replay-safe stateless requests may try another account. TUI follow-ups (`previous_response_id`) and hosted-tool turns are still held for classification, but a quality withhold never replays account-bound state or side-effecting tools across accounts; `onExhausted` returns `503 quality_degraded` or releases that held body. `autoDisable: true` disables an account on the first confirmed missing-thinking or degraded output-speed hit (soft-TPS, hard-TPS, or buffered-burst); an empty or short hold uses the idle cooldown and is not auto-disabled. The Account Maintenance switch controls `autoDisable`; turning it off restores the YAML `requestRetry.enabled` policy. Context compaction, image, video, and ForcedEgress probe requests are unchanged.
+`requestRetry` runs on the gateway request path and is independent of the sidecar. The example above explicitly enables it; built-in defaults and `config.example.yaml` leave both `enabled` and `autoDisable` off. Either switch enables request-path quality checks and retries. A thinking-model stream with enough visible output and no streamed reasoning is **not delivered**; another account is tried. `autoDisable: true` disables an account on the first confirmed missing-thinking or degraded output-speed hit (soft-TPS, hard-TPS, or buffered-burst). The Account Maintenance switch controls `autoDisable`; turning it off restores the YAML `requestRetry.enabled` policy. If every attempt still has no reasoning, `onExhausted` either returns `503 quality_degraded` or delivers the last body. Context compaction is exempt from both missing-thinking and output-speed account penalties. Image, video, stored-response, and ForcedEgress probe requests are unchanged. Grok TUI tool turns stay held so 0-thinking dumps cannot skip the gate.
 
 ```bash
-docker compose up -d --build
+docker compose --profile quality-guard up -d --build
 ```
 
 Existing preview deployments that still contain `clientKeyID` can upgrade
 directly. The field is accepted for compatibility but ignored and can be
 removed; any manually created probe key is intentionally left untouched.
 
-After changing this configuration, run `docker compose restart grok2api egress-quality-guard` to reload the base settings; policy edits made in the admin page still hot-reload.
+After changing this configuration, run `docker compose --profile quality-guard restart grok2api egress-quality-guard` to reload the base settings; policy edits made in the admin page still hot-reload.
 
-The sidecar receives a narrowly scoped internal credential from the main service and never stores or uses the administrator password. See the linked guide before enabling automatic quarantine.
+The normal `docker compose up -d` command does not start the guard or generate
+probe traffic. The sidecar receives a narrowly scoped internal credential from
+the main service and never stores or uses the administrator password. See the
+linked guide before enabling automatic quarantine.
 
 Resin usernames can contain `{account}`:
 

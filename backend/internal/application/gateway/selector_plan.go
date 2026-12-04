@@ -14,6 +14,7 @@ import (
 type candidateScore struct {
 	index             int
 	webCatalogSupport bool
+	imageProFair      bool
 	tier              int
 	preferFreeBuild   bool
 	quotaKnown        bool
@@ -22,6 +23,8 @@ type candidateScore struct {
 	inFlight          int
 	remaining         float64
 	lastSelected      time.Time
+	nodeActive        int
+	nodeLastSelected  time.Time
 }
 
 // candidatePlan 使用线性建堆保留完整路由优先级，并允许 claim 失败后按顺序取下一账号。
@@ -85,6 +88,19 @@ func candidateScoreBetter(values []account.RoutingCandidate, leftScore, rightSco
 	if leftScore.quotaKnown != rightScore.quotaKnown {
 		return leftScore.quotaKnown
 	}
+	// The owned image-capacity route must be able to spend every eligible
+	// identity regardless of administrative tier/priority. Saturated accounts
+	// were already removed above, so oldest selection is the narrow, safe
+	// fairness signal for authoritative image_pro windows.
+	if leftScore.imageProFair && rightScore.imageProFair {
+		if !leftScore.lastSelected.Equal(rightScore.lastSelected) {
+			return leftScore.lastSelected.Before(rightScore.lastSelected)
+		}
+		if leftScore.inFlight != rightScore.inFlight {
+			return leftScore.inFlight < rightScore.inFlight
+		}
+		return left.ID < right.ID
+	}
 	if leftScore.preferFreeBuild != rightScore.preferFreeBuild {
 		return leftScore.preferFreeBuild
 	}
@@ -93,6 +109,12 @@ func candidateScoreBetter(values []account.RoutingCandidate, leftScore, rightSco
 	}
 	if left.Priority != right.Priority {
 		return left.Priority > right.Priority
+	}
+	if !leftScore.nodeLastSelected.Equal(rightScore.nodeLastSelected) {
+		return leftScore.nodeLastSelected.Before(rightScore.nodeLastSelected)
+	}
+	if leftScore.nodeActive != rightScore.nodeActive {
+		return leftScore.nodeActive < rightScore.nodeActive
 	}
 	if leftScore.billingFresh != rightScore.billingFresh {
 		return leftScore.billingFresh
@@ -194,8 +216,12 @@ func (s *Selector) planCandidateIndexesWithHints(ctx context.Context, values []a
 		score := candidateScore{
 			index: index, tier: tierOrderRank(tierOrder, candidate.Credential.WebTier),
 			webCatalogSupport: candidate.Credential.Provider == account.ProviderWeb && len(tierOrder) > 0 && webTierInOrder(tierOrder, candidate.Credential.WebTier),
+			imageProFair:      candidate.Credential.Provider == account.ProviderWeb && candidate.QuotaWindow != nil && candidate.QuotaWindow.Mode == account.QuotaModeWebImagePro && candidate.QuotaWindow.Source == account.QuotaSourceUpstream,
 			preferFreeBuild:   preferFreeBuild && candidate.IsKnownFreeBuild(),
 			inFlight:          inFlight[position], lastSelected: s.lastSelectedAt[candidate.Credential.ID],
+		}
+		if load := s.nodeLoads[candidate.Credential.EgressNodeID]; load != nil && candidate.Credential.Provider == account.ProviderWeb {
+			score.nodeActive, score.nodeLastSelected = load.active, load.lastSelected
 		}
 		// 只有真实上游快照能够证明账号具备该模式额度。历史默认值和
 		// 本地预测值都属于未知能力，只保留为路由兜底。

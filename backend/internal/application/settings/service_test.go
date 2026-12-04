@@ -61,6 +61,7 @@ func TestUpdatePersistsAppliesAndReportsRestart(t *testing.T) {
 	input.ProviderWeb.ClearanceProvided = true
 	input.ProviderWeb.ClearanceMode = config.ClearanceModeOnDemand
 	input.ProviderWeb.FlareSolverrURL = "http://flaresolverr:8191"
+	input.ProviderWeb.VideoNodeSpacing, input.ProviderWeb.VideoNodeConcurrency, input.ProviderWeb.VideoPacingProvided = "2m", 2, true
 	input.Batch = BatchConfig{ImportConcurrency: 26, ConversionConcurrency: 27, SyncConcurrency: 28, RefreshConcurrency: 29, RandomDelay: "750ms"}
 
 	snapshot, err := service.Update(context.Background(), service.Get().Revision, input)
@@ -100,6 +101,12 @@ func TestUpdatePersistsAppliesAndReportsRestart(t *testing.T) {
 	}
 	if reloaded.Server.MaxConcurrentRequests != 2048 || reloaded.Provider.Build.ResponseHeaderTimeout.Value() != 7*time.Minute || reloaded.Routing.MaxAttempts != 5 || !reloaded.Routing.PreferFreeBuild || !reloaded.Routing.SegmentedSelectorEnabled || reloaded.Routing.SegmentedMinCandidates != 5000 || reloaded.Routing.SegmentedWindowSize != 96 || reloaded.Audit.BufferSize != input.Audit.BufferSize || reloaded.Media.MaxTotalBytes != 2<<30 || reloaded.Media.CleanupThresholdPercent != 75 || reloaded.Batch.SyncConcurrency != 28 || reloaded.Batch.RandomDelay.Value() != 750*time.Millisecond || reloaded.Provider.Console.BaseURL != "https://console.example.com" || reloaded.Provider.Web.ClearanceMode != config.ClearanceModeOnDemand {
 		t.Fatalf("configuration was not persisted")
+	}
+	if applied.Provider.Web.VideoNodeSpacing.Value() != 2*time.Minute || applied.Provider.Web.VideoNodeConcurrency != 2 {
+		t.Fatalf("Web video pacing was not applied: %s x%d", applied.Provider.Web.VideoNodeSpacing.Value(), applied.Provider.Web.VideoNodeConcurrency)
+	}
+	if reloaded.Provider.Web.VideoNodeSpacing.Value() != 2*time.Minute || reloaded.Provider.Web.VideoNodeConcurrency != 2 {
+		t.Fatalf("Web video node spacing was dropped on reload: %s", reloaded.Provider.Web.VideoNodeSpacing.Value())
 	}
 }
 
@@ -861,6 +868,61 @@ func TestUpdateAutoDisableDegradedAccountsRoundTrip(t *testing.T) {
 	}
 	if !reloaded.QualityGuard.RequestRetry.AutoDisable {
 		t.Fatal("persisted auto-disable switch was not restored")
+	}
+}
+
+func TestUpdateQualityHedgeSettingsRoundTrip(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.QualityGuard.RequestRetry.HedgeEnabled = false
+	cfg.QualityGuard.RequestRetry.HedgeDelay = config.Duration(8 * time.Second)
+	cfg.QualityGuard.RequestRetry.HedgeMaxConcurrent = 2
+	repo := &runtimeSettingsRepositoryStub{}
+	var applied config.Config
+	service := NewService(cfg, time.Time{}, 0, repo, nil, func(next config.Config) { applied = next })
+
+	input := service.Get().Config
+	if input.Accounts.QualityHedgeEnabled || input.Accounts.QualityHedgeDelay != "8s" || input.Accounts.QualityHedgeMaxConcurrent != 2 {
+		t.Fatalf("unexpected default hedge settings: %#v", input.Accounts)
+	}
+	input.Accounts.QualityHedgeEnabled = true
+	input.Accounts.QualityHedgeEnabledProvided = true
+	input.Accounts.QualityHedgeDelay = "6s"
+	input.Accounts.QualityHedgeDelayProvided = true
+	input.Accounts.QualityHedgeMaxConcurrent = 3
+	input.Accounts.QualityHedgeMaxConcurrentProvided = true
+
+	snapshot, err := service.Update(context.Background(), 0, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !applied.QualityGuard.RequestRetry.HedgeEnabled || applied.QualityGuard.RequestRetry.HedgeDelay.Value() != 6*time.Second || applied.QualityGuard.RequestRetry.HedgeMaxConcurrent != 3 {
+		t.Fatalf("hedge config not applied: %#v", applied.QualityGuard.RequestRetry)
+	}
+	if !snapshot.Config.Accounts.QualityHedgeEnabled || snapshot.Config.Accounts.QualityHedgeDelay != "6s" || snapshot.Config.Accounts.QualityHedgeMaxConcurrent != 3 {
+		t.Fatalf("hedge snapshot mismatch: %#v", snapshot.Config.Accounts)
+	}
+	reloaded, _, _, err := LoadPersisted(context.Background(), cfg, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reloaded.QualityGuard.RequestRetry.HedgeEnabled || reloaded.QualityGuard.RequestRetry.HedgeDelay.Value() != 6*time.Second || reloaded.QualityGuard.RequestRetry.HedgeMaxConcurrent != 3 {
+		t.Fatalf("reloaded hedge config mismatch: %#v", reloaded.QualityGuard.RequestRetry)
+	}
+
+	// 验证旧版管理端不传 hedge 字段时不会覆盖当前配置。
+	legacy := toDomainConfig(reloaded)
+	legacy.Accounts.QualityHedgeEnabled = nil
+	legacy.Accounts.QualityHedgeDelay = nil
+	legacy.Accounts.QualityHedgeMaxConcurrent = nil
+	cfg.QualityGuard.RequestRetry.HedgeEnabled = true
+	cfg.QualityGuard.RequestRetry.HedgeDelay = config.Duration(10 * time.Second)
+	cfg.QualityGuard.RequestRetry.HedgeMaxConcurrent = 3
+	kept, _, _, err := LoadPersisted(context.Background(), cfg, &runtimeSettingsRepositoryStub{value: legacy, found: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !kept.QualityGuard.RequestRetry.HedgeEnabled || kept.QualityGuard.RequestRetry.HedgeDelay.Value() != 10*time.Second || kept.QualityGuard.RequestRetry.HedgeMaxConcurrent != 3 {
+		t.Fatalf("legacy payload overrode yaml hedge config: %#v", kept.QualityGuard.RequestRetry)
 	}
 }
 

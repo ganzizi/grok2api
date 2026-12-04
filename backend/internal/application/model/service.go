@@ -21,7 +21,6 @@ import (
 
 const defaultModelSyncWorkers = 25
 const syncFailurePersistTimeout = 5 * time.Second
-const boundAccountIDChunk = 500
 
 var maxModelBatchSize = repository.MaxPageSize * len(modeldomain.Capabilities())
 
@@ -221,12 +220,9 @@ func (s *Service) ListEnabled(ctx context.Context) ([]modeldomain.Route, error) 
 }
 
 func (s *Service) ListEnabledForClientKey(ctx context.Context, key clientkeydomain.Key) ([]modeldomain.Route, error) {
-	scope, valid := clientkeydomain.NormalizeAccountScope(clientkeydomain.AccountScope{Providers: key.ProviderScope, Tiers: key.TierScope})
+	scope, valid := clientkeydomain.NormalizeAccountScope(clientkeydomain.AccountScope{Providers: key.ProviderScope, Tiers: key.TierScope, RoutingCohort: key.RoutingCohort})
 	if !valid {
 		return nil, ErrInvalidFilter
-	}
-	if !scope.IsRestricted() {
-		return s.models.ListEnabled(ctx)
 	}
 	providers := scope.Providers.Values()
 	if len(providers) == 1 && providers[0] == "all" {
@@ -236,7 +232,7 @@ func (s *Service) ListEnabledForClientKey(ctx context.Context, key clientkeydoma
 	if len(tiers) == 1 && tiers[0] == "all" {
 		tiers = nil
 	}
-	return s.models.ListEnabledForScope(ctx, repository.ModelListFilter{Providers: providers, Tiers: tiers})
+	return s.models.ListEnabledForScope(ctx, repository.ModelListFilter{Providers: providers, Tiers: tiers, RoutingCohort: scope.RoutingCohort})
 }
 
 func (s *Service) Get(ctx context.Context, id uint64) (modeldomain.Route, error) {
@@ -301,6 +297,12 @@ func (s *Service) Update(ctx context.Context, id uint64, input UpdateInput) (mod
 	}
 	var accountIDs *[]uint64
 	if input.AccountIDs != nil {
+		if value.Provider == account.ProviderWeb && value.Capability == modeldomain.CapabilityImage {
+			return modeldomain.Route{}, fmt.Errorf(
+				"%w: Web image 路由账号只能通过原子 add-only 接口变更",
+				ErrConflict,
+			)
+		}
 		validated, validateErr := s.validateBoundAccounts(ctx, value.Provider, *input.AccountIDs)
 		if validateErr != nil {
 			return modeldomain.Route{}, validateErr
@@ -330,15 +332,23 @@ func (s *Service) ListBindableAccounts(ctx context.Context, providerValue accoun
 	if !providerValue.IsValid() {
 		return nil, invalidInput("账号来源无效")
 	}
-	values, err := s.accounts.ListProviderAccountNames(ctx, providerValue)
-	if err != nil {
-		return nil, err
+	result := make([]AccountOption, 0)
+	for offset := 0; ; {
+		values, total, err := s.accounts.List(ctx, repository.AccountListQuery{
+			Page:   repository.PageQuery{Offset: offset, Limit: repository.MaxPageSize},
+			Filter: repository.AccountListFilter{Provider: string(providerValue)},
+		})
+		if err != nil {
+			return nil, err
+		}
+		for _, value := range values {
+			result = append(result, AccountOption{ID: value.ID, Name: value.Name})
+		}
+		offset += len(values)
+		if len(values) == 0 || int64(offset) >= total {
+			return result, nil
+		}
 	}
-	result := make([]AccountOption, 0, len(values))
-	for _, value := range values {
-		result = append(result, AccountOption{ID: value.ID, Name: value.Name})
-	}
-	return result, nil
 }
 
 func (s *Service) validateProviderCapability(providerValue account.Provider, capability modeldomain.Capability) (provider.Definition, error) {
@@ -356,32 +366,32 @@ func (s *Service) validateProviderCapability(providerValue account.Provider, cap
 }
 
 func (s *Service) validateBoundAccounts(ctx context.Context, providerValue account.Provider, ids []uint64) ([]uint64, error) {
-	unique := make(map[uint64]struct{}, len(ids))
-	result := make([]uint64, 0, len(ids))
-	for _, id := range ids {
-		if id == 0 {
-			return nil, invalidInput("绑定账号 ID 无效")
-		}
-		if _, exists := unique[id]; exists {
-			continue
-		}
-		unique[id] = struct{}{}
-		result = append(result, id)
+	result, err := normalizeRouteAccountIDs(ids)
+	if err != nil {
+		return nil, err
 	}
 	if len(result) == 0 {
 		return result, nil
 	}
-	for start := 0; start < len(result); start += boundAccountIDChunk {
-		end := min(start+boundAccountIDChunk, len(result))
-		chunk := result[start:end]
-		count, err := s.accounts.CountProviderAccountsByIDs(ctx, providerValue, chunk)
-		if err != nil {
-			return nil, err
+	values, _, err := s.accounts.List(ctx, repository.AccountListQuery{
+		Page: repository.PageQuery{Offset: 0, Limit: len(result)},
+		Filter: repository.AccountListFilter{
+			Provider:    string(providerValue),
+			RestrictIDs: true,
+			AccountIDs:  result,
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	available := make(map[uint64]bool, len(values))
+	for _, value := range values {
+		available[value.ID] = true
+	}
+	for _, id := range result {
+		if !available[id] {
+			return nil, invalidInput(fmt.Sprintf("账号 %d 不存在或与模型来源不匹配", id))
 		}
-		if int(count) == len(chunk) {
-			continue
-		}
-		return nil, invalidInput("有账号不存在或与模型来源不匹配")
 	}
 	return result, nil
 }

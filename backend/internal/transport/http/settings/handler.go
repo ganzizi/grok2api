@@ -85,6 +85,8 @@ type providerWebConfigDTO struct {
 	MediaConcurrency        int     `json:"mediaConcurrency"`
 	AllowNSFW               bool    `json:"allowNSFW"`
 	FreeVideoDurationCap    *int    `json:"freeVideoDurationCap,omitempty"`
+	VideoNodeSpacing        *string `json:"videoNodeSpacing,omitempty"`
+	VideoNodeConcurrency    *int    `json:"videoNodeConcurrency,omitempty"`
 	RecoveryBackoffBase     string  `json:"recoveryBackoffBase"`
 	RecoveryBackoffMax      string  `json:"recoveryBackoffMax"`
 }
@@ -131,6 +133,9 @@ type clientKeyDefaultsConfigDTO struct {
 
 type accountsConfigDTO struct {
 	AutoDisableDegradedAccounts          *bool     `json:"autoDisableDegradedAccounts,omitempty"`
+	QualityHedgeEnabled                  *bool     `json:"qualityHedgeEnabled,omitempty"`
+	QualityHedgeDelay                    *string   `json:"qualityHedgeDelay,omitempty"`
+	QualityHedgeMaxConcurrent            *int      `json:"qualityHedgeMaxConcurrent,omitempty"`
 	MarkBuildForbiddenReauth             *bool     `json:"markBuildForbiddenReauth,omitempty"`
 	BuildForbiddenReauthCodes            *[]string `json:"buildForbiddenReauthCodes,omitempty"`
 	ExcludeBuildBotFlaggedFromScheduling *bool     `json:"excludeBuildBotFlaggedFromScheduling,omitempty"`
@@ -210,6 +215,9 @@ func (value settingsConfigDTO) toApplication() settingsapp.EditableConfig {
 			MediaConcurrency: value.ProviderWeb.MediaConcurrency, AllowNSFW: value.ProviderWeb.AllowNSFW,
 			FreeVideoDurationCap:         intValue(value.ProviderWeb.FreeVideoDurationCap),
 			FreeVideoDurationCapProvided: value.ProviderWeb.FreeVideoDurationCap != nil,
+			VideoNodeSpacing:             optionalString(value.ProviderWeb.VideoNodeSpacing),
+			VideoNodeConcurrency:         intValue(value.ProviderWeb.VideoNodeConcurrency),
+			VideoPacingProvided:          value.ProviderWeb.VideoNodeSpacing != nil && value.ProviderWeb.VideoNodeConcurrency != nil,
 			RecoveryBackoffBase:          value.ProviderWeb.RecoveryBackoffBase, RecoveryBackoffMax: value.ProviderWeb.RecoveryBackoffMax,
 		},
 		ProviderConsole: settingsapp.ProviderConsoleConfig{
@@ -256,6 +264,12 @@ func (value settingsConfigDTO) toApplication() settingsapp.EditableConfig {
 		result.Accounts = settingsapp.AccountsConfig{
 			AutoDisableDegradedAccounts:                  boolValue(value.Accounts.AutoDisableDegradedAccounts),
 			AutoDisableDegradedAccountsProvided:          value.Accounts.AutoDisableDegradedAccounts != nil,
+			QualityHedgeEnabled:                          boolValue(value.Accounts.QualityHedgeEnabled),
+			QualityHedgeEnabledProvided:                  value.Accounts.QualityHedgeEnabled != nil,
+			QualityHedgeDelay:                            optionalString(value.Accounts.QualityHedgeDelay),
+			QualityHedgeDelayProvided:                    value.Accounts.QualityHedgeDelay != nil,
+			QualityHedgeMaxConcurrent:                    intValue(value.Accounts.QualityHedgeMaxConcurrent),
+			QualityHedgeMaxConcurrentProvided:            value.Accounts.QualityHedgeMaxConcurrent != nil,
 			MarkBuildForbiddenReauth:                     boolValue(value.Accounts.MarkBuildForbiddenReauth),
 			BuildForbiddenReauthCodes:                    stringSliceValue(value.Accounts.BuildForbiddenReauthCodes),
 			ExcludeBuildBotFlaggedFromScheduling:         boolValue(value.Accounts.ExcludeBuildBotFlaggedFromScheduling),
@@ -298,7 +312,8 @@ func newSettingsResponse(value settingsapp.Snapshot) settingsResponse {
 				VideoTimeout:     config.ProviderWeb.VideoTimeout,
 				MediaConcurrency: config.ProviderWeb.MediaConcurrency, AllowNSFW: config.ProviderWeb.AllowNSFW,
 				FreeVideoDurationCap: intPointer(config.ProviderWeb.FreeVideoDurationCap),
-				RecoveryBackoffBase:  config.ProviderWeb.RecoveryBackoffBase, RecoveryBackoffMax: config.ProviderWeb.RecoveryBackoffMax,
+				VideoNodeSpacing:     stringPointer(config.ProviderWeb.VideoNodeSpacing), VideoNodeConcurrency: intPointer(config.ProviderWeb.VideoNodeConcurrency),
+				RecoveryBackoffBase: config.ProviderWeb.RecoveryBackoffBase, RecoveryBackoffMax: config.ProviderWeb.RecoveryBackoffMax,
 			},
 			ProviderConsole: providerConsoleConfigDTO{
 				BaseURL: config.ProviderConsole.BaseURL, ChatTimeout: config.ProviderConsole.ChatTimeout,
@@ -336,6 +351,9 @@ func newSettingsResponse(value settingsapp.Snapshot) settingsResponse {
 			},
 			Accounts: &accountsConfigDTO{
 				AutoDisableDegradedAccounts:          boolPointer(config.Accounts.AutoDisableDegradedAccounts),
+				QualityHedgeEnabled:                  boolPointer(config.Accounts.QualityHedgeEnabled),
+				QualityHedgeDelay:                    stringPointer(config.Accounts.QualityHedgeDelay),
+				QualityHedgeMaxConcurrent:            intPointer(config.Accounts.QualityHedgeMaxConcurrent),
 				MarkBuildForbiddenReauth:             boolPointer(config.Accounts.MarkBuildForbiddenReauth),
 				BuildForbiddenReauthCodes:            stringSlicePointer(config.Accounts.BuildForbiddenReauthCodes),
 				ExcludeBuildBotFlaggedFromScheduling: boolPointer(config.Accounts.ExcludeBuildBotFlaggedFromScheduling),

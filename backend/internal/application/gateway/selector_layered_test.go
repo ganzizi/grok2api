@@ -128,6 +128,18 @@ func (r *layeredAccountRepository) UpdateHealth(_ context.Context, id uint64, _ 
 	return nil
 }
 
+func (r *layeredAccountRepository) ClearMissingThinkingStrike(_ context.Context, id uint64, provider account.Provider) (bool, int, *time.Time, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := range r.bases {
+		if r.bases[i].Credential.ID == id && r.bases[i].Credential.Provider == provider && r.bases[i].Credential.Enabled && isMissingThinkingStrike(r.bases[i].Credential.LastError) {
+			r.bases[i].Credential.LastError = ""
+			return true, r.bases[i].Credential.FailureCount, r.bases[i].Credential.CooldownUntil, nil
+		}
+	}
+	return false, 0, nil, nil
+}
+
 func (r *layeredAccountRepository) TouchLastUsed(_ context.Context, id uint64, usedAt time.Time) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()

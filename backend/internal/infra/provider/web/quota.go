@@ -137,6 +137,9 @@ func (a *Adapter) SyncQuotaGroup(ctx context.Context, credential account.Credent
 	if err != nil {
 		return provider.QuotaGroupSnapshot{}, err
 	}
+	if zero := zeroImagineProducts(body, windows); len(zero) > 0 {
+		a.logger.Info("web_imagine_quota_zero", "account_id", credential.ID, "products", diagnosticExcerpt(zero))
+	}
 	return provider.QuotaGroupSnapshot{
 		Group: account.QuotaGroupWebImagine, Modes: account.WebImagineQuotaModes(), Windows: windows, SyncedAt: now,
 	}, nil
@@ -216,18 +219,19 @@ func decodeImagineQuotaSnapshot(body []byte, accountID uint64, now time.Time) ([
 		if windowSeconds <= 0 {
 			return nil, fmt.Errorf("Grok Web Imagine 配额字段 %s 的 windowSizeSeconds 无效", item.field)
 		}
-		var resetAt *time.Time
-		if product.NextAvailableAt != nil {
-			value := product.NextAvailableAt.UTC()
-			resetAt = &value
-		} else {
-			// Imagine exposes the quota-window length but omits its anchor while
-			// the product is available. Match Web chat quota semantics by using
-			// the observation time as the rolling prediction anchor; every sync
-			// replaces this estimate, while an explicit nextAvailableAt wins.
-			value := now.Add(time.Duration(windowSeconds) * time.Second)
-			resetAt = &value
+		// Imagine exposes the quota-window length but omits its anchor while
+		// the product is available, so the observation time is the rolling
+		// prediction anchor. Measured 2026-09-29 on free video_720p: the window
+		// reopens exactly windowSizeSeconds after the generation finished, while
+		// nextAvailableAt reports that moment + 1 h. The post-job refresh runs
+		// seconds after the finish, so now+window is the real reset; keep the
+		// earlier of the two. A recovery probe that still sees 0 reschedules to
+		// upstream's nextAvailableAt, so an early estimate costs one probe.
+		value := now.Add(time.Duration(windowSeconds) * time.Second)
+		if product.NextAvailableAt != nil && product.NextAvailableAt.Before(value) {
+			value = product.NextAvailableAt.UTC()
 		}
+		resetAt := &value
 		windows = append(windows, account.QuotaWindow{
 			AccountID: accountID, Mode: item.mode, Remaining: remaining, Total: 0,
 			WindowSeconds: windowSeconds, ResetAt: resetAt, SyncedAt: &now,

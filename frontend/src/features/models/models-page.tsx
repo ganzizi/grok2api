@@ -11,6 +11,7 @@ import { z } from "zod";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { applyBoundAccountSelection } from "@/features/models/bound-accounts";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
@@ -23,7 +24,6 @@ import { Table, TableActionCell, TableActionHead, TableBody, TableCell, TableHea
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { createModel, deleteModel, deleteModels, listModelAccountOptions, listModelGroups, syncModels, updateModel, updateModelsEnabled } from "@/entities/model/model-api";
 import type { ModelEndpointCapability, ModelRouteDTO, ModelRouteGroupDTO } from "@/entities/model/types";
-import { mergeVisibleBoundAccountSelection, visibleBoundAccountsFullySelected } from "@/features/models/bind-accounts";
 import { EmptyState, ErrorState, TableLoadingRow } from "@/shared/components/data-state";
 import { DataTableShell } from "@/shared/components/data-table-shell";
 import { DataTableFilters } from "@/shared/components/data-table-filters";
@@ -51,8 +51,6 @@ export function ModelsPage() {
   const [deleting, setDeleting] = useState<ModelRouteGroup | null>(null);
   const [batchDeleteOpen, setBatchDeleteOpen] = useState(false);
   const [accountSearch, setAccountSearch] = useState("");
-  const [accountPage, setAccountPage] = useState(1);
-  const [accountPageSize, setAccountPageSize] = useState<number>(20);
   const debouncedSearch = useDebouncedValue(search);
   const schema = z.object({
     publicId: z.string().min(1, t("errors.required")),
@@ -72,7 +70,7 @@ export function ModelsPage() {
   const selectedProvider = useWatch({ control: form.control, name: "provider" });
   const selectedCapability = useWatch({ control: form.control, name: "capability" });
   const bindingMode = useWatch({ control: form.control, name: "bindingMode" });
-  const selectedAccountIDs = useWatch({ control: form.control, name: "accountIds" }) ?? [];
+  const selectedAccountIDs = useWatch({ control: form.control, name: "accountIds" });
 
   const modelsQuery = useQuery({
     queryKey: ["models", "grouped", page, pageSize, debouncedSearch, statusFilter, providerFilter, sort.field, sort.order],
@@ -164,7 +162,6 @@ export function ModelsPage() {
   function beginEdit(model: ModelRouteDTO): void {
     setEditing(model);
     setAccountSearch("");
-    setAccountPage(1);
     form.reset({
       publicId: model.publicId,
       provider: model.provider,
@@ -179,20 +176,16 @@ export function ModelsPage() {
   function beginCreate(): void {
     setEditing("new");
     setAccountSearch("");
-    setAccountPage(1);
     form.reset({ publicId: "", provider: "grok_build", upstreamModel: "", capability: "responses", enabled: true, bindingMode: false, accountIds: [] });
   }
 
   function toggleBoundAccount(id: string, checked: boolean): void {
     const current = form.getValues("accountIds");
-    if (!checked) {
-      form.setValue("accountIds", current.filter((value) => value !== id), { shouldValidate: true });
-      return;
-    }
-    if (current.includes(id)) {
-      return;
-    }
-    form.setValue("accountIds", [...current, id], { shouldValidate: true });
+    form.setValue("accountIds", checked ? [...new Set([...current, id])] : current.filter((value) => value !== id), { shouldValidate: true });
+  }
+
+  function setVisibleAccountsBound(ids: string[], checked: boolean): void {
+    form.setValue("accountIds", applyBoundAccountSelection(form.getValues("accountIds"), ids, checked), { shouldValidate: true });
   }
 
   const accountOptions = accountOptionsQuery.data?.items ?? [];
@@ -200,19 +193,6 @@ export function ModelsPage() {
   const visibleAccountOptions = normalizedAccountSearch
     ? accountOptions.filter((account) => account.name.toLocaleLowerCase().includes(normalizedAccountSearch) || account.id.includes(normalizedAccountSearch))
     : accountOptions;
-  const visibleAccountIDs = visibleAccountOptions.map((account) => account.id);
-  const selectedAccountIDSet = new Set(selectedAccountIDs);
-
-  const pageAccountCount = Math.max(1, Math.ceil(visibleAccountOptions.length / accountPageSize));
-  const currentAccountPage = Math.min(accountPage, pageAccountCount);
-  const pageAccountOptions = visibleAccountOptions.slice((currentAccountPage - 1) * accountPageSize, currentAccountPage * accountPageSize);
-  const pageAccountIDs = pageAccountOptions.map((account) => account.id);
-  const pageAccountsFullySelected = visibleBoundAccountsFullySelected(selectedAccountIDs, pageAccountIDs);
-  const everyAccountFullySelected = visibleBoundAccountsFullySelected(selectedAccountIDs, visibleAccountIDs);
-
-  function setBoundAccounts(ids: readonly string[], selectIds: boolean): void {
-    form.setValue("accountIds", mergeVisibleBoundAccountSelection(form.getValues("accountIds"), ids, selectIds), { shouldValidate: true, shouldDirty: true });
-  }
 
   const result = useMemo(() => modelsQuery.data ? { ...modelsQuery.data, items: modelsQuery.data.items.map((group) => newModelRouteGroup(group, t)) } : undefined, [modelsQuery.data, t]);
   const pageIDs = result?.items.flatMap((group) => group.routes.map((route) => route.id)) ?? [];
@@ -404,28 +384,30 @@ export function ModelsPage() {
                 </div>
                 {bindingMode ? (
                   <div className="mt-3">
-                    <div className="rounded-md bg-background/55 p-1">
-                      <div className="flex flex-wrap items-center gap-1">
-                        <div className="relative min-w-0 flex-1">
-                          <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
-                          <Input className="bg-transparent pl-8 shadow-none focus-visible:bg-background/70" value={accountSearch} onChange={(event) => { setAccountSearch(event.target.value); setAccountPage(1); }} onKeyDown={(event) => { if (event.key === "Enter") event.preventDefault(); }} placeholder={t("models.searchAccounts")} aria-label={t("models.searchAccounts")} />
+                    <div className="overflow-hidden rounded-md bg-background/55 p-1">
+                      {visibleAccountOptions.length > 0 ? (
+                        <div className="mb-1 flex flex-wrap items-center justify-end gap-2 px-1 pt-1">
+                          <Button type="button" variant="outline" size="sm" className="h-11 px-3 text-xs" disabled={visibleAccountOptions.every((account) => selectedAccountIDs.includes(account.id))} onClick={() => setVisibleAccountsBound(visibleAccountOptions.map((account) => account.id), true)}>
+                            {normalizedAccountSearch ? t("modelAccountSelection.selectFiltered", { count: visibleAccountOptions.length }) : t("modelAccountSelection.selectAll")}
+                          </Button>
+                          <Button type="button" variant="ghost" size="sm" className="h-11 px-3 text-xs" disabled={!visibleAccountOptions.some((account) => selectedAccountIDs.includes(account.id))} onClick={() => setVisibleAccountsBound(visibleAccountOptions.map((account) => account.id), false)}>
+                            {normalizedAccountSearch ? t("modelAccountSelection.clearFiltered") : t("modelAccountSelection.clearAll")}
+                          </Button>
                         </div>
-                        <Button type="button" variant="ghost" size="sm" className="h-7 shrink-0 px-2 text-xs" disabled={pageAccountIDs.length === 0} aria-pressed={pageAccountsFullySelected} onClick={() => setBoundAccounts(pageAccountIDs, !pageAccountsFullySelected)}>
-                          {pageAccountsFullySelected ? t("models.clearVisibleAccounts") : t("models.selectAllVisibleAccounts")}
-                        </Button>
-                        <Button type="button" variant="ghost" size="sm" className="h-7 shrink-0 px-2 text-xs" disabled={visibleAccountIDs.length === 0} aria-pressed={everyAccountFullySelected} onClick={() => setBoundAccounts(visibleAccountIDs, !everyAccountFullySelected)}>
-                          {everyAccountFullySelected ? t("models.clearEveryAccount") : t("models.selectEveryAccount")}
-                        </Button>
+                      ) : null}
+                      <div className="relative">
+                        <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                        <Input className="bg-transparent pl-8 shadow-none focus-visible:bg-background/70" value={accountSearch} onChange={(event) => setAccountSearch(event.target.value)} placeholder={t("models.searchAccounts")} />
                       </div>
-                      <div id="model-bound-account-list" role="group" aria-label={t("models.boundAccounts")} className="mt-1 max-h-72 overflow-y-auto overscroll-contain">
+                      <div className="mt-1 max-h-40 overflow-y-auto overscroll-contain sm:max-h-44">
                         {accountOptionsQuery.isPending ? <div className="flex min-h-20 items-center justify-center"><Spinner /></div> : null}
                         {accountOptionsQuery.isError ? <p className="p-3 text-center text-xs text-destructive">{accountOptionsQuery.error.message}</p> : null}
                         {!accountOptionsQuery.isPending && visibleAccountOptions.length === 0 ? <p className="p-3 text-center text-xs text-muted-foreground">{t("models.noBindableAccounts")}</p> : null}
-                        {pageAccountOptions.map((account) => {
+                        {visibleAccountOptions.map((account) => {
                           const controlId = `model-account-${account.id}`;
-                          const checked = selectedAccountIDSet.has(account.id);
+                          const checked = selectedAccountIDs.includes(account.id);
                           return (
-                            <label key={account.id} htmlFor={controlId} className={cn("flex h-8 cursor-pointer items-center gap-2.5 rounded-md px-2 text-xs transition-colors hover:bg-accent/40", checked && "bg-accent/55")}>
+                            <label key={account.id} htmlFor={controlId} className={cn("flex min-h-11 cursor-pointer items-center gap-2.5 rounded-md px-2 text-xs transition-colors hover:bg-accent/40", checked && "bg-accent/55")}>
                               <Checkbox id={controlId} checked={checked} onCheckedChange={(value) => toggleBoundAccount(account.id, value === true)} />
                               <span className="min-w-0 flex-1 truncate" title={account.name}>{account.name}</span>
                               <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">#{account.id}</span>
@@ -434,9 +416,7 @@ export function ModelsPage() {
                         })}
                       </div>
                     </div>
-                    {!accountOptionsQuery.isPending && accountOptions.length > 0 ? <p className="mt-2 text-xs text-muted-foreground">{t("models.bindAccountPool", { selected: selectedAccountIDs.length, total: accountOptions.length })}</p> : null}
-                    {accountOptions.length > 0 ? <Pagination className="mt-2" page={currentAccountPage} pageSize={accountPageSize} total={visibleAccountOptions.length} onPageChange={setAccountPage} onPageSizeChange={(value) => { setAccountPageSize(value); setAccountPage(1); }} /> : null}
-                    {form.formState.errors.accountIds ? <p className="mt-2 text-xs text-destructive" role="alert">{form.formState.errors.accountIds.message}</p> : null}
+                    {form.formState.errors.accountIds ? <p className="mt-2 text-xs text-destructive">{form.formState.errors.accountIds.message}</p> : null}
                   </div>
                 ) : null}
               </section>

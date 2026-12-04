@@ -277,3 +277,76 @@ func TestAccountUpdatePreservesStoredProvider(t *testing.T) {
 		t.Fatalf("updated account = %#v", updated)
 	}
 }
+
+func TestAccountRepositoryClearMissingThinkingStrike(t *testing.T) {
+	ctx := context.Background()
+	database, err := OpenSQLite(ctx, filepath.Join(t.TempDir(), "clear-thinking-strike.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if err := database.InitializeSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+	accounts := NewAccountRepository(database)
+	cred, _, err := accounts.UpsertByIdentity(ctx, account.Credential{
+		Provider: account.ProviderBuild, Name: "strike-clear", SourceKey: "strike-clear", EncryptedAccessToken: testEncryptedToken,
+		Enabled: true, AuthStatus: account.AuthStatusActive,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cooldownUntil := time.Now().UTC().Add(2 * time.Minute)
+	if err := accounts.UpdateHealth(ctx, cred.ID, cred.Provider, 2, &cooldownUntil, account.LastErrorMissingThinking, false); err != nil {
+		t.Fatal(err)
+	}
+	var events []repository.InvalidationEvent
+	accounts.SetInvalidationObserver(func(_ context.Context, event repository.InvalidationEvent) {
+		events = append(events, event)
+	})
+
+	cleared, fc, cd, err := accounts.ClearMissingThinkingStrike(ctx, cred.ID, cred.Provider)
+	if err != nil || !cleared || fc != 2 || cd == nil || !cd.Equal(cooldownUntil) {
+		t.Fatalf("ClearMissingThinkingStrike = (%t, %d, %v, %v)", cleared, fc, cd, err)
+	}
+	after, err := accounts.Get(ctx, cred.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.LastError != "" || after.FailureCount != 2 || after.CooldownUntil == nil || !after.CooldownUntil.Equal(cooldownUntil) {
+		t.Fatalf("expected last_error cleared while preserving failure_count/cooldown_until, got %#v", after)
+	}
+	if len(events) != 1 || events[0].Kind != repository.InvalidationAccountHealthChanged || events[0].HealthMarker != "" || events[0].FailureCount != 2 || events[0].CooldownUntil == nil {
+		t.Fatalf("unexpected invalidation events: %#v", events)
+	}
+
+	// 再次清除无持久标记账号或非缺思考错误应为 no-op。
+	if cleared2, _, _, err := accounts.ClearMissingThinkingStrike(ctx, cred.ID, cred.Provider); err != nil || cleared2 {
+		t.Fatalf("second clear should be no-op, got (%t, %v)", cleared2, err)
+	}
+	if err := accounts.UpdateHealth(ctx, cred.ID, cred.Provider, 1, nil, "upstream status 429", false); err != nil {
+		t.Fatal(err)
+	}
+	if cleared3, _, _, err := accounts.ClearMissingThinkingStrike(ctx, cred.ID, cred.Provider); err != nil || cleared3 {
+		t.Fatalf("non-thinking error must not be cleared, got (%t, %v)", cleared3, err)
+	}
+
+	// 已停用账号的 missing_thinking_disabled 不得清除；重新启用后可清除。
+	disabledFlag := false
+	if _, err := accounts.UpdateMany(ctx, cred.Provider, []uint64{cred.ID}, repository.AccountUpdates{Enabled: &disabledFlag}); err != nil {
+		t.Fatal(err)
+	}
+	if err := accounts.UpdateHealth(ctx, cred.ID, cred.Provider, 0, nil, account.LastErrorMissingThinkingDisabled, false); err != nil {
+		t.Fatal(err)
+	}
+	if clearedDisabled, _, _, err := accounts.ClearMissingThinkingStrike(ctx, cred.ID, cred.Provider); err != nil || clearedDisabled {
+		t.Fatalf("disabled account strike must not be cleared, got (%t, %v)", clearedDisabled, err)
+	}
+	enabledFlag := true
+	if _, err := accounts.UpdateMany(ctx, cred.Provider, []uint64{cred.ID}, repository.AccountUpdates{Enabled: &enabledFlag}); err != nil {
+		t.Fatal(err)
+	}
+	if clearedReenabled, _, _, err := accounts.ClearMissingThinkingStrike(ctx, cred.ID, cred.Provider); err != nil || !clearedReenabled {
+		t.Fatalf("re-enabled account strike should clear, got (%t, %v)", clearedReenabled, err)
+	}
+}

@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	fhttp "github.com/bogdanfinn/fhttp"
 	fhttptest "github.com/bogdanfinn/fhttp/httptest"
@@ -349,31 +350,30 @@ func TestChatImageUploadFeedsFileMetadataIntoConversation(t *testing.T) {
 	var uploadUserAgent string
 	server := fhttptest.NewServer(fhttp.HandlerFunc(func(writer fhttp.ResponseWriter, request *fhttp.Request) {
 		switch request.URL.Path {
-		case "/http/upload-file-v2/direct":
+		case "/rest/app-chat/upload-file":
+			// The grok.com composer uploads chat attachments here (JSON, base64
+			// content) and gets the fileMetadataId back synchronously.
 			uploadUserAgent = request.Header.Get("User-Agent")
 			if !strings.Contains(request.Header.Get("Cookie"), "sso=test-sso") {
 				t.Errorf("upload cookie = %q", request.Header.Get("Cookie"))
 			}
-			if err := request.ParseMultipartForm(2 << 20); err != nil {
-				t.Errorf("multipart: %v", err)
+			var upload struct {
+				FileName     string `json:"fileName"`
+				FileMimeType string `json:"fileMimeType"`
+				Content      string `json:"content"`
+			}
+			if err := json.NewDecoder(request.Body).Decode(&upload); err != nil {
+				t.Errorf("upload body: %v", err)
 				writer.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			file, header, err := request.FormFile("file")
-			if err != nil {
-				t.Errorf("file part: %v", err)
-				writer.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			defer file.Close()
-			content, _ := io.ReadAll(file)
-			if header.Filename != "image.png" || header.Header.Get("Content-Type") != "image/png" || len(content) == 0 || request.FormValue("file_source") != "" {
-				t.Errorf("upload filename=%q content-type=%q bytes=%d source=%q", header.Filename, header.Header.Get("Content-Type"), len(content), request.FormValue("file_source"))
+			if upload.FileName != "image.png" || upload.FileMimeType != "image/png" || upload.Content == "" {
+				t.Errorf("upload = %#v", upload)
 			}
 			writer.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(writer, `{"uploadId":"upload_1","fileMetadata":{"fileMetadataId":"file_meta_1","fileUri":"users/test/file_meta_1/content"}}`)
-		case "/rest/app-chat/upload-file":
-			t.Error("不应调用旧版 Base64 上传接口")
+			_, _ = io.WriteString(writer, `{"fileMetadataId":"file_meta_1","fileUri":"users/test/file_meta_1/content"}`)
+		case "/http/upload-file-v2/direct":
+			t.Error("chat attachments must use /rest/app-chat/upload-file; v2/direct is only the fallback")
 			writer.WriteHeader(http.StatusInternalServerError)
 		case "/ws/mgw/":
 			if request.Header.Get("User-Agent") != uploadUserAgent {
@@ -394,20 +394,17 @@ func TestChatImageUploadFeedsFileMetadataIntoConversation(t *testing.T) {
 			initialID := initialEvent["event_id"].(string)
 			_ = connection.WriteJSON(map[string]any{"session_id": "conv_1", "event": map[string]any{"type": "session.created", "client_event_id": initialID}})
 			_ = connection.WriteJSON(map[string]any{"session_id": "conv_1", "event": map[string]any{"type": "conversation.attached", "conversation": map[string]any{"id": "conv_1"}}})
-			var item map[string]any
-			if err := connection.ReadJSON(&item); err != nil {
-				t.Errorf("read conversation.item.create: %v", err)
-				return
-			}
-			itemEvent := item["event"].(map[string]any)
-			attachments, _ := itemEvent["file_attachment_ids"].([]any)
-			if len(attachments) != 1 || attachments[0] != "file_meta_1" {
-				t.Errorf("file_attachment_ids = %#v", itemEvent["file_attachment_ids"])
-			}
 			var create map[string]any
 			if err := connection.ReadJSON(&create); err != nil || create["event"].(map[string]any)["type"] != "response.create" {
 				t.Errorf("read response.create: value=%#v err=%v", create, err)
 				return
+			}
+			createEvent := create["event"].(map[string]any)
+			if _, hasItem := createEvent["item"].(map[string]any); !hasItem {
+				t.Errorf("response.create must carry the item inline: %#v", createEvent)
+			}
+			if createAttachments, _ := createEvent["file_attachment_ids"].([]any); len(createAttachments) != 1 || createAttachments[0] != "file_meta_1" {
+				t.Errorf("response.create file_attachment_ids = %#v", createEvent["file_attachment_ids"])
 			}
 			_ = connection.WriteJSON(map[string]any{"session_id": "conv_1", "event": map[string]any{"type": "response.chunk", "chunk": map[string]any{"text": map[string]any{"text": "seen", "channel": "CHANNEL_ASSISTANT_RESPONSE"}}}})
 			_ = connection.WriteJSON(map[string]any{"session_id": "conv_1", "event": map[string]any{"type": "response.done", "response": map[string]any{"id": "parent_1", "status": "completed"}}})
@@ -474,19 +471,14 @@ func TestForwardMessagesWebSearchEndToEnd(t *testing.T) {
 				initialID := initial["event"].(map[string]any)["event_id"].(string)
 				_ = connection.WriteJSON(map[string]any{"session_id": "conv_1", "event": map[string]any{"type": "session.created", "client_event_id": initialID}})
 				_ = connection.WriteJSON(map[string]any{"session_id": "conv_1", "event": map[string]any{"type": "conversation.attached", "conversation": map[string]any{"id": "conv_1"}}})
-				var item map[string]any
-				if err := connection.ReadJSON(&item); err != nil {
-					t.Errorf("read conversation.item.create: %v", err)
-					return
-				}
-				itemValue := item["event"].(map[string]any)["item"].(map[string]any)
-				chunks := itemValue["x_grok"].(map[string]any)["input_chunks"].([]any)
-				upstreamMessage, _ = chunks[len(chunks)-1].(map[string]any)["text"].(map[string]any)["text"].(string)
 				var create map[string]any
 				if err := connection.ReadJSON(&create); err != nil {
 					t.Errorf("read response.create: %v", err)
 					return
 				}
+				itemValue := create["event"].(map[string]any)["item"].(map[string]any)
+				chunks := itemValue["x_grok"].(map[string]any)["input_chunks"].([]any)
+				upstreamMessage, _ = chunks[len(chunks)-1].(map[string]any)["text"].(map[string]any)["text"].(string)
 				_ = connection.WriteJSON(map[string]any{"session_id": "conv_1", "event": map[string]any{"type": "response.search.result", "result": map[string]any{"url": "https://doc.rust-lang.org", "title": "The Rust Book"}}})
 				_ = connection.WriteJSON(map[string]any{"session_id": "conv_1", "event": map[string]any{"type": "response.chunk", "chunk": map[string]any{"text": map[string]any{"text": "Here you go.", "channel": "CHANNEL_ASSISTANT_RESPONSE"}}}})
 				_ = connection.WriteJSON(map[string]any{"session_id": "conv_1", "event": map[string]any{"type": "response.done", "response": map[string]any{"id": "parent_1", "status": "completed"}}})
@@ -674,6 +666,58 @@ func (egressRepositoryStub) UpdateEgressNode(context.Context, egressdomain.Node)
 
 func (egressRepositoryStub) DeleteEgressNode(context.Context, uint64) error {
 	return errors.New("unsupported")
+}
+
+type coolingImageEgressRepository struct {
+	egressRepositoryStub
+	node egressdomain.Node
+}
+
+func (r coolingImageEgressRepository) GetEgressNode(_ context.Context, id uint64) (egressdomain.Node, error) {
+	if r.node.ID != id {
+		return egressdomain.Node{}, errors.New("not found")
+	}
+	return r.node, nil
+}
+
+func TestImageCoolingBoundEgressIsMarkedPreSubmission(t *testing.T) {
+	cipher, err := security.NewCipher(base64.StdEncoding.EncodeToString(make([]byte, 32)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	encryptedToken, err := cipher.Encrypt("test-sso")
+	if err != nil {
+		t.Fatal(err)
+	}
+	encryptedProxy, err := cipher.Encrypt("http://127.0.0.1:8080")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cooldown := time.Now().UTC().Add(time.Minute)
+	repository := coolingImageEgressRepository{node: egressdomain.Node{
+		ID: 11, Name: "cooling-image-node", Scope: egressdomain.ScopeWeb, Enabled: true,
+		EncryptedProxyURL: encryptedProxy, CooldownUntil: &cooldown, LastError: "manual cooldown",
+	}}
+	adapter := NewAdapter(Config{}, infraegress.NewManager(repository, cipher), cipher, nil, nil)
+	credential := account.Credential{
+		ID: 1, Provider: account.ProviderWeb, AuthType: account.AuthTypeSSO,
+		EncryptedAccessToken: encryptedToken, EgressIdentity: "safe-image-test", EgressNodeID: 11,
+	}
+
+	_, generationErr := adapter.GenerateImage(context.Background(), provider.ImageGenerationRequest{
+		Credential: credential, Model: "grok-imagine-image-quality", Prompt: "test", Count: 1, ResponseFormat: "url",
+	})
+	if !provider.IsImagePreSubmissionError(generationErr) {
+		t.Fatalf("generation error = %v, want pre-submission marker", generationErr)
+	}
+
+	_, editErr := adapter.EditImage(context.Background(), provider.ImageEditRequest{
+		Credential: credential, Model: "imagine-image-edit", Prompt: "test",
+		ImageURLs: []string{"https://example.com/input.png"}, Count: 1, Resolution: "1k", ResponseFormat: "url",
+	})
+	if !provider.IsImagePreSubmissionError(editErr) {
+		t.Fatalf("edit error = %v, want pre-submission marker", editErr)
+	}
 }
 
 func TestLiteChatRejectsInvalidImageConfigBeforeUpstream(t *testing.T) {
@@ -1149,7 +1193,7 @@ func TestModelsUseLowestSufficientTierFirst(t *testing.T) {
 		want  []account.WebTier
 	}{
 		{model: "grok-chat-fast", want: []account.WebTier{account.WebTierBasic, account.WebTierSuper, account.WebTierHeavy}},
-		{model: "grok-chat-auto", want: []account.WebTier{account.WebTierSuper, account.WebTierHeavy}},
+		{model: "grok-chat-auto", want: []account.WebTier{account.WebTierBasic, account.WebTierSuper, account.WebTierHeavy}},
 		{model: "grok-chat-expert", want: []account.WebTier{account.WebTierSuper, account.WebTierHeavy}},
 		{model: "grok-chat-heavy", want: []account.WebTier{account.WebTierHeavy}},
 		{model: "grok-imagine-image", want: []account.WebTier{account.WebTierBasic, account.WebTierSuper, account.WebTierHeavy}},
@@ -1549,7 +1593,7 @@ func TestParseVideoStreamFixture(t *testing.T) {
 }
 
 func TestTextToVideoPayloadMatchesCapturedMediaGenInputShape(t *testing.T) {
-	payload := videoCreatePayload("雨后天晴！", "9:16", "480p", 6)
+	payload := videoCreatePayload("雨后天晴！", "9:16", "480p", 6, nil, "")
 	if len(payload) != 8 || payload["modelName"] != "imagine-video-gen" ||
 		payload["message"] != "雨后天晴！ --mode=custom" ||
 		payload["enableImageStreaming"] != true || payload["enableSideBySide"] != true ||
@@ -1587,6 +1631,216 @@ func TestTextToVideoPayloadMatchesCapturedMediaGenInputShape(t *testing.T) {
 		if _, exists := payload[field]; exists {
 			t.Fatalf("legacy field %q leaked into text-to-video payload: %#v", field, payload)
 		}
+	}
+	for _, field := range []string{"imageToVideo", "referenceToVideo"} {
+		if _, exists := mediaGenInput[field]; exists {
+			t.Fatalf("text-to-video leaked %q: %#v", field, mediaGenInput)
+		}
+	}
+}
+
+func TestImageToVideoPayloadMatchesCapturedMediaGenInputShape(t *testing.T) {
+	payload := videoCreatePayload("孙悟空发射龟派气功", "16:9", "480p", 6, []string{"0b1715dd-5e71-4ac1-ad54-17c6273219ac"}, "imageToVideo")
+	mediaGenInput, ok := payload["mediaGenInput"].(map[string]any)
+	if !ok {
+		t.Fatalf("mediaGenInput = %#v", payload["mediaGenInput"])
+	}
+	imageToVideo, ok := mediaGenInput["imageToVideo"].(map[string]any)
+	if !ok || imageToVideo["prompt"] != "孙悟空发射龟派气功" || imageToVideo["aspectRatio"] != "16:9" ||
+		imageToVideo["duration"] != 6 || imageToVideo["resolutionName"] != "480p" || imageToVideo["mode"] != "custom" {
+		t.Fatalf("imageToVideo = %#v", mediaGenInput["imageToVideo"])
+	}
+	assets, ok := imageToVideo["inputAssets"].([]string)
+	if !ok || len(assets) != 1 || assets[0] != "0b1715dd-5e71-4ac1-ad54-17c6273219ac" {
+		t.Fatalf("inputAssets = %#v", imageToVideo["inputAssets"])
+	}
+	if _, exists := mediaGenInput["textToVideo"]; exists {
+		t.Fatalf("textToVideo leaked into image-to-video: %#v", mediaGenInput)
+	}
+	if payload["enableSideBySide"] != false {
+		t.Fatalf("image-to-video must not request side-by-side (double quota): %#v", payload["enableSideBySide"])
+	}
+	for _, field := range []string{"temporary", "videoGenModelConfig", "parentPostId"} {
+		if _, exists := payload[field]; exists {
+			t.Fatalf("legacy field %q leaked: %#v", field, payload)
+		}
+	}
+}
+
+func TestReferenceToVideoPayloadMatchesCapturedMediaGenInputShape(t *testing.T) {
+	ids := []string{
+		"fb5dfd50-eece-4ac4-99ab-68515651b18b",
+		"9b399d17-be46-48e0-a1f5-ad304ff3af54",
+		"b255988d-0d51-4091-b627-e87f7db752f3",
+		"ae60c77d-7f9e-4b68-a44b-704dd25c99da",
+	}
+	payload := videoCreatePayload("参考1的女生穿着参考2的服装", "16:9", "480p", 6, ids, "referenceToVideo")
+	mediaGenInput, ok := payload["mediaGenInput"].(map[string]any)
+	if !ok {
+		t.Fatalf("mediaGenInput = %#v", payload["mediaGenInput"])
+	}
+	referenceToVideo, ok := mediaGenInput["referenceToVideo"].(map[string]any)
+	if !ok || referenceToVideo["prompt"] != "参考1的女生穿着参考2的服装" || referenceToVideo["aspectRatio"] != "16:9" ||
+		referenceToVideo["duration"] != 6 || referenceToVideo["resolutionName"] != "480p" {
+		t.Fatalf("referenceToVideo = %#v", mediaGenInput["referenceToVideo"])
+	}
+	if _, exists := referenceToVideo["mode"]; exists {
+		t.Fatalf("HAR referenceToVideo has no mode: %#v", referenceToVideo)
+	}
+	assets, ok := referenceToVideo["inputAssets"].([]string)
+	if !ok || len(assets) != 4 || assets[0] != ids[0] || assets[3] != ids[3] {
+		t.Fatalf("inputAssets = %#v", referenceToVideo["inputAssets"])
+	}
+	if _, exists := mediaGenInput["imageToVideo"]; exists {
+		t.Fatalf("imageToVideo leaked into reference-to-video: %#v", mediaGenInput)
+	}
+}
+
+// grok.com "First frame" + "Last frame" roles: referenceToVideo names the two
+// assets instead of listing them in inputAssets.
+func TestVideoCreatePayloadFirstLastFrame(t *testing.T) {
+	ids := []string{"first-asset", "last-asset"}
+	payload := videoCreatePayload("slow push in", "9:16", "720p", 6, ids, "firstLastFrame")
+	referenceToVideo, ok := payload["mediaGenInput"].(map[string]any)["referenceToVideo"].(map[string]any)
+	if !ok || referenceToVideo["firstFrameAsset"] != "first-asset" || referenceToVideo["lastFrameAsset"] != "last-asset" ||
+		referenceToVideo["prompt"] != "slow push in" || referenceToVideo["duration"] != 6 || referenceToVideo["resolutionName"] != "720p" {
+		t.Fatalf("referenceToVideo = %#v", referenceToVideo)
+	}
+	if _, exists := referenceToVideo["inputAssets"]; exists {
+		t.Fatalf("first+last frame must not also send inputAssets: %#v", referenceToVideo)
+	}
+	if payload["enableSideBySide"] != false {
+		t.Fatalf("side-by-side would spend quota twice: %#v", payload["enableSideBySide"])
+	}
+}
+
+func TestGenerateVideoUploadsAssetsIntoCapturedMediaGenInput(t *testing.T) {
+	const tinyPNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+	successBody := `{"result":{"response":{"streamingVideoGenerationResponse":{"progress":100,"videoPostId":"post_1","videoUrl":"/videos/final.mp4"}}}}`
+	tests := []struct {
+		name      string
+		image     string
+		refs      []string
+		wantKey   string
+		wantCount int
+		wantMode  bool
+	}{
+		{name: "image-to-video", image: tinyPNG, wantKey: "imageToVideo", wantCount: 1, wantMode: true},
+		{name: "reference-to-video", refs: []string{tinyPNG, tinyPNG}, wantKey: "referenceToVideo", wantCount: 2},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var uploads int
+			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+				switch request.URL.Path {
+				case "/rest/media/post/create":
+					t.Error("image/reference video unexpectedly used the retired media-post endpoint")
+					writer.WriteHeader(http.StatusInternalServerError)
+				case "/http/upload-file-v2/direct":
+					uploads++
+					if err := request.ParseMultipartForm(2 << 20); err != nil {
+						t.Errorf("multipart: %v", err)
+						writer.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					if request.FormValue("file_source") != imagineSelfUploadSource {
+						t.Errorf("file_source = %q", request.FormValue("file_source"))
+					}
+					file, header, err := request.FormFile("file")
+					if err != nil {
+						t.Errorf("file part: %v", err)
+						writer.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					defer file.Close()
+					content, _ := io.ReadAll(file)
+					if header.Header.Get("Content-Type") != "image/png" || len(content) == 0 {
+						t.Errorf("upload content-type=%q bytes=%d", header.Header.Get("Content-Type"), len(content))
+					}
+					writer.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(writer, fmt.Sprintf(`{"uploadId":"upload-%d","fileMetadata":{"fileMetadataId":"metadata-%d","fileUri":"users/test/reference/content"}}`, uploads, uploads))
+				case "/rest/app-chat/conversations/new":
+					var payload map[string]any
+					if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+						t.Errorf("decode video payload: %v", err)
+					}
+					mediaGenInput, _ := payload["mediaGenInput"].(map[string]any)
+					block, ok := mediaGenInput[test.wantKey].(map[string]any)
+					if !ok {
+						t.Errorf("%s payload = %#v", test.wantKey, payload)
+						writer.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					assets, _ := block["inputAssets"].([]any)
+					if len(assets) != test.wantCount {
+						t.Errorf("inputAssets = %#v", block["inputAssets"])
+					}
+					if test.wantMode && block["mode"] != "custom" {
+						t.Errorf("mode = %#v", block["mode"])
+					}
+					if !test.wantMode {
+						if _, exists := block["mode"]; exists {
+							t.Errorf("unexpected mode in referenceToVideo: %#v", block)
+						}
+					}
+					writer.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(writer, successBody)
+				default:
+					writer.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer server.Close()
+
+			cipher, err := security.NewCipher(base64.StdEncoding.EncodeToString(make([]byte, 32)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			encryptedToken, err := cipher.Encrypt("test-sso")
+			if err != nil {
+				t.Fatal(err)
+			}
+			manager := infraegress.NewManager(egressRepositoryStub{}, cipher)
+			adapter := NewAdapter(Config{
+				BaseURL: server.URL, StatsigMode: "manual", StatsigManualValue: "test",
+				VideoTimeoutSeconds: 5, MaxInputImageBytes: 1 << 20,
+			}, manager, cipher, nil, nil)
+			result, err := adapter.GenerateVideo(context.Background(), provider.VideoRequest{
+				Credential:    account.Credential{ID: 1, Provider: account.ProviderWeb, EncryptedAccessToken: encryptedToken},
+				Prompt:        "animate",
+				Duration:      6,
+				AspectRatio:   "16:9",
+				Resolution:    "480p",
+				ImageURL:      test.image,
+				ReferenceURLs: test.refs,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result.URL != "https://assets.grok.com/videos/final.mp4" {
+				t.Fatalf("result = %#v", result)
+			}
+			if uploads != test.wantCount {
+				t.Fatalf("uploads = %d, want %d", uploads, test.wantCount)
+			}
+		})
+	}
+}
+
+func TestGenerateVideoRejectsCombinedImageAndReferenceAudios(t *testing.T) {
+	adapter := NewAdapter(Config{}, nil, nil, nil, nil)
+	// image + exactly one reference is the first+last-frame pair and goes on;
+	// anything more is still the forbidden image/reference_images mix.
+	_, err := adapter.GenerateVideo(context.Background(), provider.VideoRequest{
+		Prompt: "x", Duration: 6, ImageURL: "https://example.com/a.png", ReferenceURLs: []string{"https://example.com/b.png", "https://example.com/c.png"},
+	})
+	if err == nil || !strings.Contains(err.Error(), "不能与 reference_images") {
+		t.Fatalf("combined error = %v", err)
+	}
+	_, err = adapter.GenerateVideo(context.Background(), provider.VideoRequest{
+		Prompt: "x", Duration: 6, ReferenceAudios: []string{"voice_1"},
+	})
+	if err == nil || !strings.Contains(err.Error(), "reference_audios") {
+		t.Fatalf("audio error = %v", err)
 	}
 }
 

@@ -21,6 +21,7 @@ import (
 	dashboardapp "github.com/chenyme/grok2api/backend/internal/application/dashboard"
 	egressapp "github.com/chenyme/grok2api/backend/internal/application/egress"
 	"github.com/chenyme/grok2api/backend/internal/application/gateway"
+	imagecapacityapp "github.com/chenyme/grok2api/backend/internal/application/imagecapacity"
 	invalidationapp "github.com/chenyme/grok2api/backend/internal/application/invalidation"
 	mediaapp "github.com/chenyme/grok2api/backend/internal/application/media"
 	modelapp "github.com/chenyme/grok2api/backend/internal/application/model"
@@ -216,7 +217,6 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (*Applicat
 	}, cipher)
 	cliAdapter.SetLogger(logger)
 	cliAdapter.SetEgress(egressManager)
-	cliAdapter.SetOAuthPool(infraegress.NewOAuthPool(egressRepo, cipher))
 	cliAdapter.SetVideoUploadIssuer(mediaService)
 	reasoningReplay := reasoningreplay.New(reasoningReplayStore, reasoningreplay.Config{
 		Enabled: cfg.Routing.ReasoningReplayEnabled,
@@ -315,7 +315,6 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (*Applicat
 	egressService.ConfigureAutoAssignBounds(cfg.Routing.AutoAssignMaxNodeShare, cfg.Routing.AutoAssignMaxMigrationShare)
 	egressService.SetClearanceManager(egressManager)
 	egressService.SetNodeProber(egressManager)
-	egressService.SetBuildOAuthProber(infraegress.ProbeAuthXAI)
 	egressService.SetOperationsConfigInvalidator(egressManager)
 	egressManager.SetFailureProber(egressService.TestNode)
 	clientKeyService := clientkeyapp.NewService(clientKeyRepo, rateLimiter, concurrency, cfg.ClientKeyDefaults.RPMLimit, cfg.ClientKeyDefaults.MaxConcurrent, cipher)
@@ -357,6 +356,7 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (*Applicat
 	modelRepo.SetInvalidationObserver(invalidationService.Notify)
 	clientKeyRepo.SetInvalidationObserver(invalidationService.Notify)
 	gatewayService := gateway.NewService(modelService, auditService, accountService, clientKeyService, providers, selector, responseRepo, cfg.Routing.MaxAttempts)
+	imageCapacityService := imagecapacityapp.NewService(clientKeyService, modelService, providers, selector, gatewayService, auditRepo)
 	gatewayService.UpdateQualityRetry(qualityRetryRuntime(cfg.QualityGuard))
 	gatewayService.UpdateVideoMaxAttempts(cfg.Routing.VideoMaxAttempts)
 	gatewayService.UpdateMarkBuildChatDeniedAsReauth(cfg.Routing.MarkBuildChatDeniedAsReauth)
@@ -438,7 +438,7 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (*Applicat
 			MaxOutputTokens: cfg.QualityGuard.MaxOutputTokens,
 		}
 	}
-	router := httpserver.New(httpserver.Dependencies{Logger: logger, RequestTimeout: cfg.Server.RequestTimeout.Value(), MaxBodyBytes: cfg.Server.MaxBodyBytes, TrustedProxies: cfg.Server.TrustedProxies, ConcurrencyGate: inferenceConcurrency, SecureCookies: cfg.Auth.SecureCookies, SwaggerEnabled: cfg.Server.SwaggerEnabled, PublicAPIBaseURL: cfg.Frontend.EffectivePublicAPIBaseURL(), FrontendStaticPath: cfg.Frontend.StaticPath, Readiness: readiness, TrafficReady: startup.acceptsTraffic, AdminAuth: adminService, Accounts: accountService, AccountSync: accountSyncService, Models: modelService, ClientKeys: clientKeyService, Audits: auditService, Dashboard: dashboardService, Gateway: gatewayService, Media: mediaService, Settings: settingsService, Egress: egressService, QualityGuardStatePath: qualityGuardPath("state.json"), QualityGuardConfigPath: qualityGuardPath("runtime-config.json"), QualityGuardToken: qualityGuardToken, QualityGuardProbe: qualityGuardProbe, Updates: updateService})
+	router := httpserver.New(httpserver.Dependencies{Logger: logger, RequestTimeout: cfg.Server.RequestTimeout.Value(), MaxBodyBytes: cfg.Server.MaxBodyBytes, TrustedProxies: cfg.Server.TrustedProxies, ConcurrencyGate: inferenceConcurrency, SecureCookies: cfg.Auth.SecureCookies, SwaggerEnabled: cfg.Server.SwaggerEnabled, PublicAPIBaseURL: cfg.Frontend.EffectivePublicAPIBaseURL(), FrontendStaticPath: cfg.Frontend.StaticPath, Readiness: readiness, TrafficReady: startup.acceptsTraffic, AdminAuth: adminService, Accounts: accountService, AccountSync: accountSyncService, Models: modelService, ClientKeys: clientKeyService, ImageCapacity: imageCapacityService, Audits: auditService, Dashboard: dashboardService, Gateway: gatewayService, Media: mediaService, Settings: settingsService, Egress: egressService, QualityGuardStatePath: qualityGuardPath("state.json"), QualityGuardConfigPath: qualityGuardPath("runtime-config.json"), QualityGuardToken: qualityGuardToken, QualityGuardProbe: qualityGuardProbe, Updates: updateService})
 	server := &http.Server{Addr: cfg.Server.Listen, Handler: router, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: cfg.Server.ReadTimeout.Value(), IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 64 << 10}
 	return &Application{
 		logger: logger, database: database, server: server,
@@ -469,14 +469,15 @@ func webProviderConfig(cfg config.Config) webprovider.Config {
 		VideoTimeoutSeconds: int(cfg.Provider.Web.VideoTimeout.Value().Seconds()), MaxInputImageBytes: cfg.Media.MaxImageBytes,
 		AllowNSFW:            cfg.Provider.Web.AllowNSFW,
 		FreeVideoDurationCap: cfg.Provider.Web.FreeVideoDurationCap,
+		VideoNodeSpacing:     cfg.Provider.Web.VideoNodeSpacing.Value(),
+		VideoNodeConcurrency: cfg.Provider.Web.VideoNodeConcurrency,
 	}
 }
 
 func clearanceConfig(cfg config.Config) infraegress.ClearanceConfig {
 	return infraegress.ClearanceConfig{
 		Mode: cfg.Provider.Web.ClearanceMode, FlareSolverrURL: cfg.Provider.Web.FlareSolverrURL,
-		TargetURL: cfg.Provider.Web.BaseURL, ConsoleTargetURL: cfg.Provider.Console.BaseURL,
-		Timeout:         cfg.Provider.Web.ClearanceTimeout.Value(),
+		TargetURL: cfg.Provider.Web.BaseURL, Timeout: cfg.Provider.Web.ClearanceTimeout.Value(),
 		RefreshInterval: cfg.Provider.Web.ClearanceRefresh.Value(),
 	}
 }
@@ -500,10 +501,8 @@ func accountAutoCleanConfig(value config.AccountsConfig) accountapp.AutoCleanCon
 func qualityRetryRuntime(value config.QualityGuardConfig) gateway.QualityRetryRuntime {
 	retry := value.RequestRetry
 	return gateway.QualityRetryRuntime{
-		// Auto-disable needs request-path detection even when the YAML retry
-		// switch is off. Derive this at runtime so turning auto-disable off
-		// restores the original policy without persisting a second switch.
-		Enabled:                         retry.Enabled || retry.AutoDisable,
+		// 自动停用或分时并发均依赖请求内质量闸门；在运行时推导 Enabled，关闭后可无损恢复原有 YAML 策略。
+		Enabled:                         retry.Enabled || retry.AutoDisable || retry.HedgeEnabled,
 		MaxAttempts:                     retry.MaxAttempts,
 		HoldTimeout:                     retry.HoldTimeout.Value(),
 		MinOutputTokens:                 int64(retry.MinOutputTokens),
@@ -513,6 +512,9 @@ func qualityRetryRuntime(value config.QualityGuardConfig) gateway.QualityRetryRu
 		IdleAccountCooldown:             retry.IdleAccountCooldown.Value(),
 		MinEncryptedBytes:               retry.MinEncryptedBytes,
 		EncryptedBytesPerReasoningToken: retry.EncryptedBytesPerReasoningToken,
+		HedgeEnabled:                    retry.HedgeEnabled,
+		HedgeDelay:                      retry.HedgeDelay.Value(),
+		HedgeMaxConcurrent:              retry.HedgeMaxConcurrent,
 		SoftTPS:                         value.SoftTPS,
 		HardTPS:                         value.HardTPS,
 		MinGenerationMS:                 value.MinimumGenerationWindow.Value().Milliseconds(),

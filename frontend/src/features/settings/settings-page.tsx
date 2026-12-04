@@ -14,7 +14,6 @@ import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { EgressNodes } from "@/features/settings/egress-nodes";
-import { BuildOAuthProxies } from "@/features/settings/build-oauth-proxies";
 import { VersionUpdateSection } from "@/features/system/version-update";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { isByteSizeUnit, isDurationUnit, MAX_ROUTING_ATTEMPTS, type ByteSizeValue, type DurationValue, UNLIMITED_ROUTING_ATTEMPTS } from "@/features/settings/settings-model";
@@ -31,6 +30,7 @@ export function SettingsPage() {
   const limitedVideoRoutingAttemptsRef = useRef(999);
   const autoCleanEnabled = form.watch("accounts.autoCleanReauthEnabled") === true;
   const buildForbiddenReauthEnabled = form.watch("accounts.markBuildForbiddenReauth") === true;
+  const qualityHedgeEnabled = form.watch("accounts.qualityHedgeEnabled") === true;
   const segmentedSelectorEnabled = form.watch("routing.segmentedSelector.enabled") === true;
 
   if (settingsQuery.isError) {
@@ -117,7 +117,6 @@ export function SettingsPage() {
               <SettingsField controlId="provider-stream-idle-timeout" label={t("settingsBuildTransport.streamIdleTimeout")} description={t("settingsBuildTransport.streamIdleTimeoutHelp")} error={form.formState.errors.providerBuild?.streamIdleTimeout?.message}><Controller control={form.control} name="providerBuild.streamIdleTimeout" render={({ field }) => <DurationInput id="provider-stream-idle-timeout" value={field.value} onChange={field.onChange} />} /></SettingsField>
             </div>
           </SettingsSection>
-          <BuildOAuthProxies />
           </SettingsPane>
 
           <SettingsPane value="web">
@@ -446,6 +445,42 @@ export function SettingsPage() {
                       <Switch id="accounts-auto-disable-degraded" checked={Boolean(field.value)} onCheckedChange={field.onChange} />
                     </div>
                   )} />
+                </SettingsField>
+                <SettingsField controlId="accounts-quality-hedge-enabled" label={t("settings.accounts.qualityHedgeEnabled")} description={t("settings.accounts.qualityHedgeEnabledHelp")}>
+                  <Controller control={form.control} name="accounts.qualityHedgeEnabled" render={({ field }) => (
+                    <div className="flex h-9 items-center">
+                      <Switch id="accounts-quality-hedge-enabled" checked={Boolean(field.value)} onCheckedChange={field.onChange} />
+                    </div>
+                  )} />
+                </SettingsField>
+                <SettingsField
+                  controlId="accounts-quality-hedge-delay"
+                  label={t("settings.accounts.qualityHedgeDelay")}
+                  description={t("settings.accounts.qualityHedgeDelayHelp")}
+                  error={form.formState.errors.accounts?.qualityHedgeDelay?.message}
+                >
+                  <Controller
+                    control={form.control}
+                    name="accounts.qualityHedgeDelay"
+                    render={({ field }) => (
+                      <DurationInput id="accounts-quality-hedge-delay" value={field.value} onChange={field.onChange} disabled={!qualityHedgeEnabled} />
+                    )}
+                  />
+                </SettingsField>
+                <SettingsField
+                  controlId="accounts-quality-hedge-max-concurrent"
+                  label={t("settings.accounts.qualityHedgeMaxConcurrent")}
+                  description={t("settings.accounts.qualityHedgeMaxConcurrentHelp")}
+                  error={form.formState.errors.accounts?.qualityHedgeMaxConcurrent?.message}
+                >
+                  <Input
+                    id="accounts-quality-hedge-max-concurrent"
+                    type="number"
+                    min={2}
+                    max={6}
+                    disabled={!qualityHedgeEnabled}
+                    {...form.register("accounts.qualityHedgeMaxConcurrent", { valueAsNumber: true })}
+                  />
                 </SettingsField>
               </div>
             </SettingsSection>

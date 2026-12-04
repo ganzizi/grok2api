@@ -204,6 +204,7 @@ func (s *Service) executeImage(
 	var response *provider.Response
 	var lastCredentialFailure *accountdomain.Credential
 	var lastCredentialError error
+	var submissionState imageSubmissionState
 	for attempt := 0; attemptPolicy.allows(attempt); attempt++ {
 		if selection == nil {
 			selection, err = s.selector.beginSelectionSessionForKey(ctx, route.Provider, route.ID, route.UpstreamModel, quotaMode, "", excluded, false, key.AccountScope())
@@ -212,6 +213,10 @@ func (s *Service) executeImage(
 			lease, err = selection.Acquire(ctx, excluded, false)
 		}
 		if err != nil {
+			if submissionState.canProveNotSubmitted() {
+				writeFailureAudit(http.StatusServiceUnavailable, "upstream_not_submitted", lastCredentialFailure)
+				return nil, fmt.Errorf("%w: %w", ErrUpstreamNotSubmitted, err)
+			}
 			errorCode := "upstream_unavailable"
 			var selectionFailure *SelectionUnavailableError
 			if errors.As(err, &selectionFailure) {
@@ -230,10 +235,36 @@ func (s *Service) executeImage(
 			lease.Release()
 			continue
 		}
-		lease.markSelectorUpstreamStarted()
 		response, err = execute(ctx, route.Provider, credential, route.UpstreamModel)
 		if err != nil {
 			s.logger.Error("image_upstream_failed", "event_id", eventID, "request_id", requestID, "model", externalModel, "provider", route.Provider, "account_id", credential.ID, "error", err)
+			if provider.IsImagePreSubmissionError(err) && ctx.Err() == nil {
+				failedCredential := credential
+				lastCredentialFailure = &failedCredential
+				lastCredentialError = err
+				if credential.EgressNodeID == 0 {
+					// An unbound credential receives its physical egress inside
+					// the Adapter. The selection session cannot prove that a
+					// second unbound credential would use a different node, so
+					// stop here instead of performing a same-egress retry.
+					lease.Release()
+					writeFailureAudit(http.StatusServiceUnavailable, "upstream_not_submitted", lastCredentialFailure)
+					return nil, fmt.Errorf("%w: %w", ErrUpstreamNotSubmitted, err)
+				}
+				if selection != nil {
+					selection.excludeEgressNode(credential.EgressNodeID)
+				}
+				lease.Release()
+				response = nil
+				err = nil
+				continue
+			}
+			// Any error not explicitly proven pre-submission may have
+			// crossed the generation write boundary. Record that fact before
+			// every credential-rejection continue/return so an earlier safe
+			// attempt can never leak a false not-submitted sentinel.
+			submissionState.markMayHaveSubmitted()
+			lease.markSelectorUpstreamStarted()
 			if isSSOCredentialRejected(err, credential) {
 				s.markSSOCredentialRejected(ctx, credential, fmt.Sprintf("%s SSO credential rejected", credential.Provider))
 				failedCredential := credential
@@ -253,6 +284,8 @@ func (s *Service) executeImage(
 			writeFailureAudit(http.StatusBadGateway, errorCode, &credential)
 			return nil, err
 		}
+		lease.markSelectorUpstreamStarted()
+		submissionState.markMayHaveSubmitted()
 		if response.StatusCode == http.StatusUnauthorized && credential.AuthType == accountdomain.AuthTypeSSO {
 			_, _ = readRetryableBody(response.Body)
 			s.markSSOCredentialRejected(ctx, credential, fmt.Sprintf("%s SSO credential rejected", credential.Provider))
@@ -288,15 +321,21 @@ func (s *Service) executeImage(
 			if reconcileErr != nil || !exhausted {
 				s.selector.MarkFailure(ctx, credential, response.StatusCode, retryAfter)
 			}
-			if attemptPolicy.hasNext(attempt) {
-				_, _ = readRetryableBody(response.Body)
-				lease.Release()
-				continue
-			}
+			// A remote-window 429 updates future routing state, but the response
+			// does not prove that the image payload was rejected before submit.
+			// Return this response instead of risking a duplicate image on a
+			// second identity.
 		}
 		break
 	}
 	if response == nil {
+		if submissionState.canProveNotSubmitted() {
+			writeFailureAudit(http.StatusServiceUnavailable, "upstream_not_submitted", lastCredentialFailure)
+			if lastCredentialError == nil {
+				lastCredentialError = ErrNoAvailableAccount
+			}
+			return nil, fmt.Errorf("%w: %w", ErrUpstreamNotSubmitted, lastCredentialError)
+		}
 		writeFailureAudit(http.StatusServiceUnavailable, "upstream_unavailable", lastCredentialFailure)
 		if lastCredentialError == nil {
 			lastCredentialError = ErrNoAvailableAccount

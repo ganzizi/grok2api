@@ -24,6 +24,7 @@ func (h *Handler) Register(router *gin.RouterGroup) {
 	router.POST("/client-keys", h.create)
 	router.PATCH("/client-keys/batch", h.batchUpdate)
 	router.DELETE("/client-keys", h.batchDelete)
+	router.GET("/client-keys/:id/concurrency", h.concurrency)
 	router.GET("/client-keys/:id/secret", h.revealSecret)
 	router.PATCH("/client-keys/:id", h.update)
 	router.DELETE("/client-keys/:id", h.delete)
@@ -41,6 +42,7 @@ type createRequest struct {
 	ProviderScope        *[]string `json:"providerScope"`
 	TierScope            *[]string `json:"tierScope"`
 	AccountPool          *string   `json:"accountPool"`
+	RoutingCohort        string    `json:"routingCohort"`
 }
 
 type updateRequest struct {
@@ -55,6 +57,7 @@ type updateRequest struct {
 	ProviderScope        *[]string `json:"providerScope"`
 	TierScope            *[]string `json:"tierScope"`
 	AccountPool          *string   `json:"accountPool"`
+	RoutingCohort        *string   `json:"routingCohort"`
 }
 
 type batchUpdateRequest struct {
@@ -80,7 +83,18 @@ type keyResponse struct {
 	AllowedModelIDs      []string   `json:"allowedModelIds"`
 	ProviderScope        []string   `json:"providerScope"`
 	TierScope            []string   `json:"tierScope"`
+	RoutingCohort        string     `json:"routingCohort"`
 	LastUsedAt           *time.Time `json:"lastUsedAt,omitempty"`
+}
+
+type concurrencyResponse struct {
+	ID                   uint64 `json:"id,string"`
+	Name                 string `json:"name"`
+	Prefix               string `json:"prefix"`
+	ClientKeyFingerprint string `json:"clientKeyFingerprint"`
+	RPMLimit             int    `json:"rpmLimit"`
+	MaxConcurrent        int    `json:"maxConcurrent"`
+	CurrentInflight      int    `json:"currentInflight"`
 }
 
 func (h *Handler) list(c *gin.Context) {
@@ -164,7 +178,7 @@ func (h *Handler) create(c *gin.Context) {
 		response.Error(c, http.StatusBadRequest, "invalidAccountScope", err.Error())
 		return
 	}
-	input := clientkeyapp.CreateInput{Name: request.Name, Enabled: enabled, ExpiresAt: expiresAt, BillingLimitUSDTicks: request.BillingLimitUSDTicks, AllowedModels: modelIDs}
+	input := clientkeyapp.CreateInput{Name: request.Name, Enabled: enabled, ExpiresAt: expiresAt, BillingLimitUSDTicks: request.BillingLimitUSDTicks, AllowedModels: modelIDs, RoutingCohort: request.RoutingCohort}
 	if providerScope != nil {
 		input.ProviderScope = *providerScope
 	}
@@ -205,7 +219,7 @@ func (h *Handler) update(c *gin.Context) {
 		response.Error(c, http.StatusBadRequest, "invalidAccountScope", err.Error())
 		return
 	}
-	input := clientkeyapp.UpdateInput{Name: request.Name, Enabled: request.Enabled, RPMLimit: request.RPMLimit, MaxConcurrent: request.MaxConcurrent, BillingLimitUSDTicks: request.BillingLimitUSDTicks, AllowModelAliases: request.AllowModelAliases, ProviderScope: providerScope, TierScope: tierScope}
+	input := clientkeyapp.UpdateInput{Name: request.Name, Enabled: request.Enabled, RPMLimit: request.RPMLimit, MaxConcurrent: request.MaxConcurrent, BillingLimitUSDTicks: request.BillingLimitUSDTicks, AllowModelAliases: request.AllowModelAliases, ProviderScope: providerScope, TierScope: tierScope, RoutingCohort: request.RoutingCohort}
 	if request.ExpiresAt != nil {
 		if *request.ExpiresAt == "" {
 			input.ClearExpiresAt = true
@@ -249,6 +263,29 @@ func (h *Handler) revealSecret(c *gin.Context) {
 	response.Success(c, http.StatusOK, gin.H{"secret": secret})
 }
 
+func (h *Handler) concurrency(c *gin.Context) {
+	id, ok := pathID(c)
+	if !ok {
+		return
+	}
+	snapshot, err := h.service.GetConcurrencySnapshot(c.Request.Context(), id)
+	if err != nil {
+		h.writeServiceError(c, "clientKeyConcurrencyReadFailed", err)
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.Header("Pragma", "no-cache")
+	response.Success(c, http.StatusOK, concurrencyResponse{
+		ID:                   snapshot.ID,
+		Name:                 snapshot.Name,
+		Prefix:               snapshot.Prefix,
+		ClientKeyFingerprint: snapshot.KeyFingerprint,
+		RPMLimit:             snapshot.RPMLimit,
+		MaxConcurrent:        snapshot.MaxConcurrent,
+		CurrentInflight:      snapshot.CurrentInflight,
+	})
+}
+
 func (h *Handler) delete(c *gin.Context) {
 	id, ok := pathID(c)
 	if !ok {
@@ -274,6 +311,8 @@ func (h *Handler) writeServiceError(c *gin.Context, code string, err error) {
 		response.Error(c, http.StatusConflict, "clientKeySecretUnavailable", err.Error())
 	case errors.Is(err, clientkeyapp.ErrSystemManaged):
 		response.Error(c, http.StatusConflict, "clientKeySystemManaged", err.Error())
+	case errors.Is(err, clientkeyapp.ErrRuntimeUnavailable):
+		response.Error(c, http.StatusServiceUnavailable, "clientKeyRuntimeUnavailable", "客户端 Key 运行态暂不可用")
 	default:
 		response.Error(c, http.StatusInternalServerError, code, "客户端 Key 操作失败")
 	}
@@ -288,7 +327,7 @@ func newKeyResponse(value clientkeydomain.Key) keyResponse {
 		ID: value.ID, Name: value.Name, Prefix: value.Prefix, Enabled: value.Enabled, ExpiresAt: value.ExpiresAt,
 		RPMLimit: value.RPMLimit, MaxConcurrent: value.MaxConcurrent, BillingLimitUSDTicks: value.BillingLimitUSDTicks,
 		BilledUsageUSDTicks: value.BilledUsageUSDTicks, AllowModelAliases: value.AllowModelAliases, AllowedModelIDs: ids,
-		ProviderScope: value.ProviderScope.Values(), TierScope: value.TierScope.Values(), LastUsedAt: value.LastUsedAt,
+		ProviderScope: value.ProviderScope.Values(), TierScope: value.TierScope.Values(), RoutingCohort: value.AccountScope().RoutingCohort, LastUsedAt: value.LastUsedAt,
 	}
 }
 

@@ -69,55 +69,43 @@ func (s *Selector) beginSelectionSessionForKey(ctx context.Context, provider acc
 
 	for index, candidate := range values {
 		value := applyHealthSnapshot(candidate.Credential, healthOverrides)
-		if !accountScopeAllowsCandidate(provider, accountScope, candidate) {
+		admission := s.evaluateCandidateAdmission(provider, upstreamModel, quotaMode, candidate, value, accountScope, quotaConsumed, now, candidateAdmissionOptions{
+			excluded: excluded, allowQuotaProbe: allowQuotaProbe,
+		})
+		switch admission.state {
+		case candidateAdmissionSkipped:
 			continue
-		}
-		if excluded[value.ID] || value.AuthStatus != account.AuthStatusActive {
+		case candidateAdmissionUnsupported:
+			consideredCandidates++
 			continue
-		}
-		consideredCandidates++
-		if !s.candidateSupportsModel(provider, upstreamModel, quotaMode, candidate) {
-			continue
-		}
-		supportedCandidates++
-		if candidate.ModelQuotaBlock != nil && now.Before(candidate.ModelQuotaBlock.CooldownUntil) {
+		case candidateAdmissionModelCooling:
+			consideredCandidates++
+			supportedCandidates++
 			modelCoolingCandidates++
-			earliestRetry = earlierFuture(earliestRetry, candidate.ModelQuotaBlock.CooldownUntil, now)
+			earliestRetry = earlierFuture(earliestRetry, admission.retryAfter, now)
 			continue
-		}
-		if candidateEgressLeaseCooling(candidate, value, now) {
+		case candidateAdmissionCooling:
+			consideredCandidates++
+			supportedCandidates++
 			coolingCandidates++
-			earliestRetry = earlierFuture(earliestRetry, candidate.EgressLeaseBlock.CooldownUntil, now)
+			earliestRetry = earlierFuture(earliestRetry, admission.retryAfter, now)
 			continue
-		}
-		if value.CooldownUntil != nil && now.Before(*value.CooldownUntil) {
-			coolingCandidates++
-			earliestRetry = earlierFuture(earliestRetry, *value.CooldownUntil, now)
-			continue
-		}
-		if recovery := candidate.QuotaRecovery; recovery != nil && recovery.Status != account.QuotaRecoveryStatusActive {
-			if recovery.NextProbeAt != nil && !now.Before(*recovery.NextProbeAt) {
-				session.probeCandidates = append(session.probeCandidates, index)
-			} else {
-				quotaCandidates++
-				if recovery.NextProbeAt != nil {
-					earliestRetry = earlierFuture(earliestRetry, *recovery.NextProbeAt, now)
-				}
-			}
-			continue
-		}
-		if candidate.Billing != nil && candidate.Billing.IsExhausted(value.MinimumRemaining) {
+		case candidateAdmissionQuotaBlocked:
+			consideredCandidates++
+			supportedCandidates++
 			quotaCandidates++
+			earliestRetry = earlierFuture(earliestRetry, admission.retryAfter, now)
 			continue
-		}
-		if quotaWindowExhausted(candidate, quotaConsumed) {
-			quotaCandidates++
-			if candidate.QuotaWindow.ResetAt != nil {
-				earliestRetry = earlierFuture(earliestRetry, *candidate.QuotaWindow.ResetAt, now)
-			}
+		case candidateAdmissionQuotaProbe:
+			consideredCandidates++
+			supportedCandidates++
+			session.probeCandidates = append(session.probeCandidates, index)
 			continue
+		case candidateAdmissionEligible:
+			consideredCandidates++
+			supportedCandidates++
+			session.normalCandidates = append(session.normalCandidates, index)
 		}
-		session.normalCandidates = append(session.normalCandidates, index)
 	}
 
 	if len(session.normalCandidates) > 0 || (allowQuotaProbe && len(session.probeCandidates) > 0) {
@@ -166,6 +154,68 @@ func (session *selectionSession) Acquire(ctx context.Context, excluded map[uint6
 	return session.acquireNormal(ctx, excluded)
 }
 
+// AcquirePreferringDifferent 在分时并发拉起后续分支时优先避开与在飞分支相同的团队和代理出口；
+// 若号池中没有满足避让条件的可用候选，则无缝回退到常规 Acquire，且不破坏原有候选计划。
+func (session *selectionSession) AcquirePreferringDifferent(
+	ctx context.Context,
+	excluded map[uint64]bool,
+	allowQuotaProbe bool,
+	avoidTeams map[string]bool,
+	avoidEgressNodes map[uint64]bool,
+) (*accountLease, error) {
+	if len(avoidTeams) > 0 || len(avoidEgressNodes) > 0 {
+		preferredExcluded := make(map[uint64]bool, len(excluded)+len(session.values))
+		for id, blocked := range excluded {
+			if blocked {
+				preferredExcluded[id] = true
+			}
+		}
+		for _, candidate := range session.values {
+			cred := candidate.Credential
+			if preferredExcluded[cred.ID] {
+				continue
+			}
+			if (cred.TeamID != "" && avoidTeams[cred.TeamID]) || (cred.EgressNodeID != 0 && avoidEgressNodes[cred.EgressNodeID]) {
+				preferredExcluded[cred.ID] = true
+			}
+		}
+		if lease, err := session.tryAcquirePreferredNormal(ctx, preferredExcluded); err != nil {
+			return nil, err
+		} else if lease != nil {
+			return lease, nil
+		}
+	}
+	return session.Acquire(ctx, excluded, allowQuotaProbe)
+}
+
+func (session *selectionSession) tryAcquirePreferredNormal(ctx context.Context, preferredExcluded map[uint64]bool) (*accountLease, error) {
+	indexes := session.unexcludedNormalIndexes(preferredExcluded)
+	if len(indexes) == 0 {
+		return nil, nil
+	}
+	plan, err := session.selector.planCandidateIndexes(ctx, session.values, indexes, time.Now().UTC(), session.selector.resolveTierOrder(session.provider, session.upstreamModel, session.quotaMode))
+	if err != nil {
+		return nil, err
+	}
+	for candidate, ok := plan.Next(); ok; candidate, ok = plan.Next() {
+		if session.candidateExcluded(preferredExcluded, candidate.Credential.ID) {
+			continue
+		}
+		lease, err := session.selector.claimAccountSlotTracked(ctx, candidate.Credential, &session.materialFailures)
+		if err != nil {
+			if errors.Is(err, errRoutingCredentialStale) {
+				session.markCandidateStale(candidate.Credential.ID)
+				continue
+			}
+			return nil, err
+		}
+		if lease != nil {
+			return session.completeNormalLease(ctx, lease, candidate, preferredExcluded)
+		}
+	}
+	return nil, nil
+}
+
 // RetryAccount 将一个已被本请求取出的普通账号放回下一次选号的最前面。
 // 仅用于出口重建后的无账号归因重试，不能用于账号级失败。
 func (session *selectionSession) RetryAccount(accountID uint64) {
@@ -176,6 +226,23 @@ func (session *selectionSession) RetryAccount(accountID uint64) {
 		if session.values[index].Credential.ID == accountID {
 			session.retryAccountID = accountID
 			return
+		}
+	}
+}
+
+// excludeEgressNode removes every request-local candidate bound to nodeID.
+// Egress cooldown and transport failures belong to the shared outbound
+// identity, so retrying another credential on that same node cannot help.
+func (session *selectionSession) excludeEgressNode(nodeID uint64) {
+	if nodeID == 0 {
+		return
+	}
+	for _, candidate := range session.values {
+		if candidate.Credential.EgressNodeID == nodeID {
+			session.markCandidateStale(candidate.Credential.ID)
+			if session.retryAccountID == candidate.Credential.ID {
+				session.retryAccountID = 0
+			}
 		}
 	}
 }

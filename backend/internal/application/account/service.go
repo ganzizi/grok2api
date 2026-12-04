@@ -17,6 +17,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	auditapp "github.com/chenyme/grok2api/backend/internal/application/audit"
 	egressapp "github.com/chenyme/grok2api/backend/internal/application/egress"
 	accountdomain "github.com/chenyme/grok2api/backend/internal/domain/account"
 	"github.com/chenyme/grok2api/backend/internal/infra/provider"
@@ -192,6 +193,8 @@ type QuotaView struct {
 
 type View struct {
 	Credential         accountdomain.Credential
+	QualityLease       *accountdomain.EgressLeaseBlock
+	QualityHistory     *repository.AccountDegradeHistory
 	Billing            *accountdomain.Billing
 	Quota              QuotaView
 	QuotaWindows       []accountdomain.QuotaWindow
@@ -209,6 +212,7 @@ type UpdateInput struct {
 	Priority               *int
 	MaxConcurrent          *int
 	MinimumRemaining       *float64
+	RoutingCohort          *string
 	CloudflareCookies      *string
 	ClearCloudflareCookies bool
 	// BuildSuperEntitled 仅 grok_build 可设置；非 Build 返回业务错误。
@@ -307,12 +311,15 @@ type BuildConversionResult struct {
 }
 
 type ListFilter struct {
-	Provider  string
-	QuotaType string
-	Status    string
-	Egress    string
-	Renewal   string
-	Risk      string
+	Provider          string
+	QuotaType         string
+	Status            string
+	Quality           string
+	QualityWindow     string
+	QualityThresholds auditapp.DegradeThresholds
+	Egress            string
+	Renewal           string
+	Risk              string
 	// Agreement applies only to grok_web accounts.
 	Agreement string
 	// Association values are provider-specific: Web supports build, console, and combined filters;
@@ -556,6 +563,7 @@ func (s *Service) List(ctx context.Context, page, pageSize int, search string, f
 	if (filter.Provider != "" && !accountdomain.Provider(filter.Provider).IsValid()) ||
 		!oneOf(filter.QuotaType, "", "free", "paid", "unknown", "auto", "basic", "super", "heavy") ||
 		!oneOf(filter.Status, "", "active", "disabled", "reauthRequired", "cooldown", "waitingReset", "probing") ||
+		!oneOf(filter.Quality, "", "marked", "none", "history", "disabled", "quarantined") ||
 		!egressValid ||
 		!oneOf(filter.Renewal, "", "refreshable", "unrefreshable") ||
 		!oneOf(filter.Risk, "", "flagged", "normal") ||
@@ -571,10 +579,16 @@ func (s *Service) List(ctx context.Context, page, pageSize int, search string, f
 		value := filter.Renewal == "refreshable"
 		refreshable = &value
 	}
+	now := s.now()
+	qualityQuery, err := auditapp.NewDegradeQuery(filter.QualityWindow, filter.QualityThresholds, now)
+	if err != nil {
+		return nil, 0, ErrInvalidFilter
+	}
 	repositoryFilter := repository.AccountListFilter{
-		Provider: filter.Provider, QuotaType: filter.QuotaType, Status: filter.Status, Egress: egressMode,
+		Provider: filter.Provider, QuotaType: filter.QuotaType, Status: filter.Status, Quality: filter.Quality, Egress: egressMode,
 		EgressNodeID: egressNodeID, EgressSourceID: egressSourceID,
-		Refreshable: refreshable, Agreement: filter.Agreement, Association: filter.Association, Now: s.now(),
+		Refreshable: refreshable, Agreement: filter.Agreement, Association: filter.Association, Now: now,
+		QualityQuery: &qualityQuery,
 	}
 	if filter.Risk != "" {
 		if _, ok := s.accounts.(buildBotFlagIndexRepository); ok {
@@ -619,10 +633,24 @@ func (s *Service) List(ctx context.Context, page, pageSize int, search string, f
 	if err != nil {
 		return nil, 0, err
 	}
+	qualityLeases, err := s.accounts.GetActiveEgressLeaseBlocks(ctx, accountIDs, now)
+	if err != nil {
+		return nil, 0, err
+	}
+	qualityHistory, err := s.audits.GetAccountDegradeHistory(ctx, accountIDs, qualityQuery)
+	if err != nil {
+		return nil, 0, err
+	}
 	views := make([]View, 0, len(values))
 	for _, value := range values {
 		metadata := s.buildBotFlagMetadata(value)
 		view := View{Credential: value, BuildBotFlagged: metadata.BuildBotFlagged, BuildBotFlagSource: metadata.BuildBotFlagSource}
+		if lease, ok := qualityLeases[value.ID]; ok {
+			view.QualityLease = &lease
+		}
+		if history, ok := qualityHistory[value.ID]; ok {
+			view.QualityHistory = &history
+		}
 		if billing, ok := billings[value.ID]; ok {
 			view.Billing = &billing
 		}
@@ -811,14 +839,21 @@ func (s *Service) BatchUpdate(ctx context.Context, providerValue accountdomain.P
 	if input.MinimumRemaining != nil && *input.MinimumRemaining < 0 {
 		return 0, invalidInput("minimumRemaining 不能小于零")
 	}
+	if input.RoutingCohort != nil {
+		normalized, valid := accountdomain.NormalizeRoutingCohort(*input.RoutingCohort)
+		if !valid {
+			return 0, invalidInput("routingCohort 无效")
+		}
+		input.RoutingCohort = &normalized
+	}
 	if input.Name != nil {
 		return 0, invalidInput("批量更新不支持修改账号名称")
 	}
-	updated, err := s.accounts.UpdateMany(ctx, providerValue, ids, repository.AccountUpdates{Enabled: input.Enabled, Priority: input.Priority, MaxConcurrent: input.MaxConcurrent, MinimumRemaining: input.MinimumRemaining})
+	updated, err := s.accounts.UpdateMany(ctx, providerValue, ids, repository.AccountUpdates{Enabled: input.Enabled, Priority: input.Priority, MaxConcurrent: input.MaxConcurrent, MinimumRemaining: input.MinimumRemaining, RoutingCohort: input.RoutingCohort})
 	if err != nil {
 		return 0, mapRepositoryError(err)
 	}
-	if input.Enabled != nil && !*input.Enabled && s.sticky != nil {
+	if (input.RoutingCohort != nil || input.Enabled != nil && !*input.Enabled) && s.sticky != nil {
 		if batchDeleter, ok := s.sticky.(repository.StickySessionBatchDeleter); ok {
 			_ = batchDeleter.DeleteByAccounts(ctx, ids)
 		} else {
@@ -1056,6 +1091,24 @@ func (s *Service) Get(ctx context.Context, id uint64) (View, error) {
 	}
 	metadata := s.buildBotFlagMetadata(value)
 	view := View{Credential: value, BuildBotFlagged: metadata.BuildBotFlagged, BuildBotFlagSource: metadata.BuildBotFlagSource}
+	qualityLeases, err := s.accounts.GetActiveEgressLeaseBlocks(ctx, []uint64{id}, s.now())
+	if err != nil {
+		return View{}, err
+	}
+	if lease, ok := qualityLeases[id]; ok {
+		view.QualityLease = &lease
+	}
+	qualityQuery, err := auditapp.NewDegradeQuery("", auditapp.DegradeThresholds{}, s.now())
+	if err != nil {
+		return View{}, err
+	}
+	qualityHistory, err := s.audits.GetAccountDegradeHistory(ctx, []uint64{id}, qualityQuery)
+	if err != nil {
+		return View{}, err
+	}
+	if history, ok := qualityHistory[id]; ok {
+		view.QualityHistory = &history
+	}
 	if billing, err := s.accounts.GetBilling(ctx, id); err == nil {
 		view.Billing = &billing
 	} else if !errors.Is(err, repository.ErrNotFound) {
@@ -1749,6 +1802,7 @@ func (s *Service) syncWebCredentialsToConsole(ctx context.Context, values []acco
 		seed := parsed[0]
 		seed.Provider = accountdomain.ProviderConsole
 		seed.AuthType = accountdomain.AuthTypeSSO
+		seed.RoutingCohort = value.RoutingCohort
 		seed.Name = webConsoleAccountName(value.Name, seed.Name)
 		if strings.TrimSpace(value.EncryptedCloudflareCookie) != "" {
 			cookies, decryptErr := s.cipher.Decrypt(value.EncryptedCloudflareCookie)
@@ -2045,6 +2099,7 @@ func (s *Service) convertWebAccountToBuild(ctx context.Context, id uint64, strat
 	}
 	seed.Provider = accountdomain.ProviderBuild
 	seed.AuthType = accountdomain.AuthTypeOAuth
+	seed.RoutingCohort = value.RoutingCohort
 	if linkedBuildSourceKey != "" {
 		seed.SourceKey = linkedBuildSourceKey
 	}
@@ -2226,6 +2281,7 @@ func (s *Service) Update(ctx context.Context, id uint64, input UpdateInput) (Vie
 		return View{}, mapRepositoryError(err)
 	}
 	enabledChanged := input.Enabled != nil && value.Enabled != *input.Enabled
+	routingCohortChanged := false
 	if input.Name != nil {
 		value.Name = strings.TrimSpace(*input.Name)
 		if value.Name == "" {
@@ -2249,6 +2305,15 @@ func (s *Service) Update(ctx context.Context, id uint64, input UpdateInput) (Vie
 			return View{}, invalidInput("minimumRemaining 不能小于零")
 		}
 		value.MinimumRemaining = *input.MinimumRemaining
+	}
+	if input.RoutingCohort != nil {
+		normalized, valid := accountdomain.NormalizeRoutingCohort(*input.RoutingCohort)
+		if !valid {
+			return View{}, invalidInput("routingCohort 无效")
+		}
+		current, _ := accountdomain.NormalizeRoutingCohort(value.RoutingCohort)
+		routingCohortChanged = current != normalized
+		value.RoutingCohort = normalized
 	}
 	if input.ClearCloudflareCookies {
 		value.EncryptedCloudflareCookie = ""
@@ -2290,7 +2355,7 @@ func (s *Service) Update(ctx context.Context, id uint64, input UpdateInput) (Vie
 	if err != nil {
 		return View{}, mapRepositoryError(err)
 	}
-	if !updated.Enabled && s.sticky != nil {
+	if (!updated.Enabled || routingCohortChanged) && s.sticky != nil {
 		_ = s.sticky.DeleteByAccount(ctx, updated.ID)
 	} else if updated.Enabled && s.providers != nil && s.providers.SupportsCredentialRefresh(updated.Provider) {
 		s.WakeCredentialRefresh()
@@ -3089,7 +3154,9 @@ func preserveActiveQuotaWindows(existing, incoming []accountdomain.QuotaWindow, 
 // 均以上游快照为准；Console 的 resource-exhausted 还可能表示瞬时
 // RPS/RPM 限流，不能在未查询 /usage 时直接将账号冻结 24 小时。
 func (s *Service) ReconcileRateLimit(ctx context.Context, id uint64, mode string, retryAfter time.Duration) (RateLimitReconcileState, error) {
-	if mode == "weekly" || isConsoleUsageQuotaMode(mode) {
+	// Web imagine 429 (code 8) is usually a per-IP throttle, not spent quota:
+	// ask upstream instead of zeroing the window for a day.
+	if mode == "weekly" || isConsoleUsageQuotaMode(mode) || isWebImagineQuotaMode(mode) {
 		var window accountdomain.QuotaWindow
 		var err error
 		if isConsoleUsageQuotaMode(mode) {
@@ -4674,6 +4741,10 @@ func (s *Service) persistSeed(ctx context.Context, seed provider.CredentialSeed)
 }
 
 func (s *Service) credentialFromSeed(seed provider.CredentialSeed) (accountdomain.Credential, error) {
+	routingCohort, routingCohortValid := accountdomain.NormalizeRoutingCohort(seed.RoutingCohort)
+	if !routingCohortValid {
+		return accountdomain.Credential{}, invalidInput("routingCohort 无效")
+	}
 	accessEncrypted, err := s.cipher.Encrypt(seed.AccessToken)
 	if err != nil {
 		return accountdomain.Credential{}, err
@@ -4712,7 +4783,7 @@ func (s *Service) credentialFromSeed(seed provider.CredentialSeed) (accountdomai
 		}
 		authType = definition.Credential.AuthType
 	}
-	value := accountdomain.Credential{Provider: providerValue, AuthType: authType, WebTier: seed.WebTier, Name: seed.Name, Email: seed.Email, UserID: seed.UserID, TeamID: seed.TeamID, SourceKey: sourceKey, OIDCClientID: seed.OIDCClientID, EncryptedAccessToken: accessEncrypted, EncryptedRefreshToken: refreshEncrypted, EncryptedCloudflareCookie: cloudflareEncrypted, ExpiresAt: seed.ExpiresAt, Enabled: true, AuthStatus: accountdomain.AuthStatusActive, Priority: accountdomain.DefaultPriority, MaxConcurrent: accountdomain.DefaultMaxConcurrent, MinimumRemaining: accountdomain.DefaultMinimumRemaining, WebNSFWEnabledAt: seed.WebNSFWEnabledAt, WebTermsAcceptedAt: seed.WebTermsAcceptedAt, WebTermsAcceptedVersion: seed.WebTermsAcceptedVersion, WebBirthDateSetAt: seed.WebBirthDateSetAt}
+	value := accountdomain.Credential{Provider: providerValue, AuthType: authType, WebTier: seed.WebTier, Name: seed.Name, Email: seed.Email, UserID: seed.UserID, TeamID: seed.TeamID, SourceKey: sourceKey, RoutingCohort: routingCohort, OIDCClientID: seed.OIDCClientID, EncryptedAccessToken: accessEncrypted, EncryptedRefreshToken: refreshEncrypted, EncryptedCloudflareCookie: cloudflareEncrypted, ExpiresAt: seed.ExpiresAt, Enabled: true, AuthStatus: accountdomain.AuthStatusActive, Priority: accountdomain.DefaultPriority, MaxConcurrent: accountdomain.DefaultMaxConcurrent, MinimumRemaining: accountdomain.DefaultMinimumRemaining, WebNSFWEnabledAt: seed.WebNSFWEnabledAt, WebTermsAcceptedAt: seed.WebTermsAcceptedAt, WebTermsAcceptedVersion: seed.WebTermsAcceptedVersion, WebBirthDateSetAt: seed.WebBirthDateSetAt}
 	value.BuildBotFlagSource = s.credentialMetadata(value).BuildBotFlagSource
 	if providerValue == accountdomain.ProviderConsole {
 		value.ConsoleAPIKeyID = strings.TrimSpace(seed.ConsoleAPIKeyID)

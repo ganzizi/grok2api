@@ -364,8 +364,11 @@ type Selector struct {
 	leaseWakeMu            sync.Mutex
 	leaseWake              chan struct{}
 	lastSelectedAt         map[uint64]time.Time
+	// nodeLoads spreads accounts across egress IPs; guarded by selectionMu.
+	nodeLoads              map[uint64]*nodeLoad
 	lastSuccessAt          map[uint64]time.Time
 	healthOverrides        map[uint64]routingHealthOverride
+	healthyThinkingStreak  map[uint64]int
 	quotaConsumed          map[quotaConsumptionKey]int
 	staleFallbackLoggedAt  map[string]time.Time
 	candidates             map[candidateCacheKey]candidateSnapshot
@@ -390,7 +393,7 @@ func NewSelector(accounts repository.AccountRepository, concurrency repository.C
 	if len(capacityWait) > 0 && capacityWait[0] > 0 {
 		wait = capacityWait[0]
 	}
-	return &Selector{accounts: accounts, concurrency: concurrency, sticky: sticky, tierOrders: tierOrders, stickyTTL: stickyTTL, cooldownBase: cooldownBase, cooldownMax: cooldownMax, capacityWait: wait, leaseWake: make(chan struct{}), logger: slog.Default(), lastSelectedAt: make(map[uint64]time.Time), lastSuccessAt: make(map[uint64]time.Time), healthOverrides: make(map[uint64]routingHealthOverride), quotaConsumed: make(map[quotaConsumptionKey]int), staleFallbackLoggedAt: make(map[string]time.Time), candidates: make(map[candidateCacheKey]candidateSnapshot), routingBases: make(map[routingBaseCacheKey]routingBaseSnapshot), routingOverlays: make(map[routingOverlayCacheKey]routingOverlaySnapshot), routingAccountProvider: make(map[uint64]account.Provider), baseProviderVersion: make(map[account.Provider]uint64), overlayProviderVersion: make(map[account.Provider]uint64), concurrencySnapshots: resultcache.New[[32]byte, map[string]int](maxConcurrencySnapshots, concurrencySnapshotTTL)}
+	return &Selector{accounts: accounts, concurrency: concurrency, sticky: sticky, tierOrders: tierOrders, stickyTTL: stickyTTL, cooldownBase: cooldownBase, cooldownMax: cooldownMax, capacityWait: wait, leaseWake: make(chan struct{}), logger: slog.Default(), lastSelectedAt: make(map[uint64]time.Time), lastSuccessAt: make(map[uint64]time.Time), healthOverrides: make(map[uint64]routingHealthOverride), healthyThinkingStreak: make(map[uint64]int), quotaConsumed: make(map[quotaConsumptionKey]int), staleFallbackLoggedAt: make(map[string]time.Time), candidates: make(map[candidateCacheKey]candidateSnapshot), routingBases: make(map[routingBaseCacheKey]routingBaseSnapshot), routingOverlays: make(map[routingOverlayCacheKey]routingOverlaySnapshot), routingAccountProvider: make(map[uint64]account.Provider), baseProviderVersion: make(map[account.Provider]uint64), overlayProviderVersion: make(map[account.Provider]uint64), concurrencySnapshots: resultcache.New[[32]byte, map[string]int](maxConcurrencySnapshots, concurrencySnapshotTTL)}
 }
 
 // SetLogger wires the application logger into routing degradation diagnostics.
@@ -551,59 +554,43 @@ func (s *Selector) acquire(ctx context.Context, provider account.Provider, model
 	var earliestRetry time.Time
 	for index, candidate := range values {
 		value := applyHealthSnapshot(candidate.Credential, healthOverrides)
-		if forcedEgressNodeID != 0 && value.EgressNodeID != forcedEgressNodeID {
+		admission := s.evaluateCandidateAdmission(provider, upstreamModel, quotaMode, candidate, value, accountScope, quotaConsumed, now, candidateAdmissionOptions{
+			excluded: excluded, allowQuotaProbe: allowQuotaProbe, forcedEgressNodeID: forcedEgressNodeID,
+		})
+		switch admission.state {
+		case candidateAdmissionSkipped:
 			continue
-		}
-		if !accountScopeAllowsCandidate(provider, accountScope, candidate) {
+		case candidateAdmissionUnsupported:
+			consideredCandidates++
 			continue
-		}
-		if excluded[value.ID] || value.AuthStatus != account.AuthStatusActive {
-			continue
-		}
-		consideredCandidates++
-		if !s.candidateSupportsModel(provider, upstreamModel, quotaMode, candidate) {
-			continue
-		}
-		supportedCandidates++
-		if candidate.ModelQuotaBlock != nil && now.Before(candidate.ModelQuotaBlock.CooldownUntil) {
+		case candidateAdmissionModelCooling:
+			consideredCandidates++
+			supportedCandidates++
 			modelCoolingCandidates++
-			earliestRetry = earlierFuture(earliestRetry, candidate.ModelQuotaBlock.CooldownUntil, now)
+			earliestRetry = earlierFuture(earliestRetry, admission.retryAfter, now)
 			continue
-		}
-		if candidateEgressLeaseCooling(candidate, value, now) {
+		case candidateAdmissionCooling:
+			consideredCandidates++
+			supportedCandidates++
 			coolingCandidates++
-			earliestRetry = earlierFuture(earliestRetry, candidate.EgressLeaseBlock.CooldownUntil, now)
+			earliestRetry = earlierFuture(earliestRetry, admission.retryAfter, now)
 			continue
-		}
-		if value.CooldownUntil != nil && now.Before(*value.CooldownUntil) {
-			coolingCandidates++
-			earliestRetry = earlierFuture(earliestRetry, *value.CooldownUntil, now)
-			continue
-		}
-		quotaRecovery := candidate.QuotaRecovery
-		if quotaRecovery != nil && quotaRecovery.Status != account.QuotaRecoveryStatusActive {
-			if allowQuotaProbe && quotaRecovery.NextProbeAt != nil && !now.Before(*quotaRecovery.NextProbeAt) {
-				probeCandidates = append(probeCandidates, index)
-			} else {
-				quotaCandidates++
-				if quotaRecovery.NextProbeAt != nil {
-					earliestRetry = earlierFuture(earliestRetry, *quotaRecovery.NextProbeAt, now)
-				}
-			}
-			continue
-		}
-		if candidate.Billing != nil && candidate.Billing.IsExhausted(value.MinimumRemaining) {
+		case candidateAdmissionQuotaBlocked:
+			consideredCandidates++
+			supportedCandidates++
 			quotaCandidates++
+			earliestRetry = earlierFuture(earliestRetry, admission.retryAfter, now)
 			continue
-		}
-		if quotaWindowExhausted(candidate, quotaConsumed) {
-			quotaCandidates++
-			if candidate.QuotaWindow.ResetAt != nil {
-				earliestRetry = earlierFuture(earliestRetry, *candidate.QuotaWindow.ResetAt, now)
-			}
+		case candidateAdmissionQuotaProbe:
+			consideredCandidates++
+			supportedCandidates++
+			probeCandidates = append(probeCandidates, index)
 			continue
+		case candidateAdmissionEligible:
+			consideredCandidates++
+			supportedCandidates++
+			normalCandidates = append(normalCandidates, index)
 		}
-		normalCandidates = append(normalCandidates, index)
 	}
 	materialFailures := credentialMaterialFailureTracker{}
 	if len(normalCandidates) == 0 && len(probeCandidates) == 0 {
@@ -851,6 +838,7 @@ func (s *Selector) AcquirePinnedForQualityProbe(ctx context.Context, provider ac
 }
 
 func (s *Selector) acquirePinned(ctx context.Context, provider account.Provider, accountID, modelRouteID uint64, upstreamModel, quotaMode string, inference, ignoreEgressLeaseBlock bool, requestedScope clientkeydomain.AccountScope) (lease *accountLease, err error) {
+	ctx = context.WithValue(ctx, pinnedClaimKey{}, true)
 	accountScope, scopeValid := clientkeydomain.NormalizeAccountScope(requestedScope)
 	defer annotateSelectionAccountScope(&err, accountScope)
 	if !scopeValid || !accountScope.AllowsProvider(provider) {
@@ -878,26 +866,21 @@ func (s *Selector) acquirePinned(ctx context.Context, provider account.Provider,
 			return nil, pinnedUnavailableError(accountID, value.Name)
 		}
 		if inference {
-			if !s.candidateSupportsModel(provider, upstreamModel, quotaMode, candidate) {
+			admission := s.evaluateCandidateAdmission(provider, upstreamModel, quotaMode, candidate, value, accountScope, quotaConsumed, now, candidateAdmissionOptions{
+				allowQuotaProbe: true, ignoreEgressLeaseBlock: ignoreEgressLeaseBlock,
+			})
+			switch admission.state {
+			case candidateAdmissionSkipped:
+				return nil, pinnedUnavailableError(accountID, value.Name)
+			case candidateAdmissionUnsupported:
 				return nil, &SelectionUnavailableError{Reason: SelectionUnsupportedModel}
-			}
-			if candidate.ModelQuotaBlock != nil && now.Before(candidate.ModelQuotaBlock.CooldownUntil) {
-				return nil, &SelectionUnavailableError{Reason: SelectionModelCooling, RetryAfter: retryDelay(now, candidate.ModelQuotaBlock.CooldownUntil)}
-			}
-			if !ignoreEgressLeaseBlock && candidateEgressLeaseCooling(candidate, value, now) {
-				return nil, &SelectionUnavailableError{Reason: SelectionCooling, RetryAfter: retryDelay(now, candidate.EgressLeaseBlock.CooldownUntil)}
-			}
-			if value.CooldownUntil != nil && now.Before(*value.CooldownUntil) {
-				return nil, &SelectionUnavailableError{Reason: SelectionCooling, RetryAfter: retryDelay(now, *value.CooldownUntil)}
-			}
-			if recovery := candidate.QuotaRecovery; recovery != nil && recovery.Status != account.QuotaRecoveryStatusActive {
-				if recovery.NextProbeAt == nil || now.Before(*recovery.NextProbeAt) {
-					var retryAfter time.Duration
-					if recovery.NextProbeAt != nil {
-						retryAfter = retryDelay(now, *recovery.NextProbeAt)
-					}
-					return nil, &SelectionUnavailableError{Reason: SelectionQuotaExhausted, RetryAfter: retryAfter}
-				}
+			case candidateAdmissionModelCooling:
+				return nil, &SelectionUnavailableError{Reason: SelectionModelCooling, RetryAfter: retryDelay(now, admission.retryAfter)}
+			case candidateAdmissionCooling:
+				return nil, &SelectionUnavailableError{Reason: SelectionCooling, RetryAfter: retryDelay(now, admission.retryAfter)}
+			case candidateAdmissionQuotaBlocked:
+				return nil, &SelectionUnavailableError{Reason: SelectionQuotaExhausted, RetryAfter: retryDelay(now, admission.retryAfter)}
+			case candidateAdmissionQuotaProbe:
 				lease, err := s.acquirePinnedCapacity(ctx, value, nil)
 				if err != nil {
 					if errors.Is(err, errRoutingCredentialStale) {
@@ -914,19 +897,10 @@ func (s *Selector) acquirePinned(ctx context.Context, provider account.Provider,
 					return nil, fmt.Errorf("绑定的上游账号恢复探测已被占用")
 				}
 				lease.QuotaProbe = true
-				lease.QuotaProbeKind = recovery.Kind
+				lease.QuotaProbeKind = candidate.QuotaRecovery.Kind
 				lease.Billing = candidate.Billing
 				return lease, nil
-			}
-			if candidate.Billing != nil && candidate.Billing.IsExhausted(value.MinimumRemaining) {
-				return nil, &SelectionUnavailableError{Reason: SelectionQuotaExhausted}
-			}
-			if quotaWindowExhausted(candidate, quotaConsumed) {
-				var retryAfter time.Duration
-				if candidate.QuotaWindow.ResetAt != nil {
-					retryAfter = retryDelay(now, *candidate.QuotaWindow.ResetAt)
-				}
-				return nil, &SelectionUnavailableError{Reason: SelectionQuotaExhausted, RetryAfter: retryAfter}
+			case candidateAdmissionEligible:
 			}
 		}
 		lease, err := s.acquirePinnedCapacity(ctx, value, nil)
@@ -948,6 +922,11 @@ func pinnedUnavailableError(accountID uint64, name string) *SelectionUnavailable
 }
 
 func accountScopeAllowsCandidate(provider account.Provider, scope clientkeydomain.AccountScope, candidate account.RoutingCandidate) bool {
+	// Cohort equality is the first candidate-level admission check. Console's
+	// tier bypass and later model/binding filters must never cross this boundary.
+	if !scope.AllowsRoutingCohort(candidate.Credential.RoutingCohort) {
+		return false
+	}
 	if provider == account.ProviderConsole {
 		return true
 	}
@@ -1041,8 +1020,14 @@ const (
 
 func (s *Selector) markSuccess(ctx context.Context, credential account.Credential, quotaProbe bool) {
 	now := time.Now().UTC()
-	keepThinkingStrike := isMissingThinkingStrike(credential.LastError)
-	healthChanged := credential.FailureCount > 0 || credential.CooldownUntil != nil || credential.LastError != ""
+	// 结合最新健康覆盖视图，防止并发旧租约把刚被自动清除的缺思考标记重新写回数据库。
+	effective := s.applyRoutingHealth(credential, now)
+	keepThinkingStrike := isMissingThinkingStrike(effective.LastError)
+	desiredLastError := ""
+	if keepThinkingStrike {
+		desiredLastError = lastErrorMissingThinking
+	}
+	healthChanged := effective.FailureCount > 0 || effective.CooldownUntil != nil || effective.LastError != desiredLastError
 	touchLastUsed := healthChanged
 	s.selectionMu.Lock()
 	if last := s.lastSuccessAt[credential.ID]; last.IsZero() || now.Sub(last) >= successPersistInterval {
@@ -1053,14 +1038,10 @@ func (s *Selector) markSuccess(ctx context.Context, credential account.Credentia
 	}
 	s.selectionMu.Unlock()
 	if healthChanged {
-		lastError := ""
-		if keepThinkingStrike {
-			lastError = lastErrorMissingThinking
-		}
-		if err := s.accounts.UpdateHealth(ctx, credential.ID, credential.Provider, 0, nil, lastError, true); err == nil {
+		if err := s.accounts.UpdateHealth(ctx, credential.ID, credential.Provider, 0, nil, desiredLastError, true); err == nil {
 			s.ApplyInvalidation(repository.InvalidationEvent{
 				Kind: repository.InvalidationAccountHealthChanged, Provider: credential.Provider, AccountID: credential.ID,
-				HealthMarker: account.NormalizeHealthMarker(lastError),
+				HealthMarker: account.NormalizeHealthMarker(desiredLastError),
 			})
 		}
 	} else if touchLastUsed {
@@ -1232,9 +1213,80 @@ func (s *Selector) clearQuotaConsumptionAccount(provider account.Provider, accou
 	s.quotaMu.Unlock()
 }
 
+func (s *Selector) resetHealthyThinkingStreak(accountID uint64) {
+	if s == nil || accountID == 0 {
+		return
+	}
+	s.healthMu.Lock()
+	delete(s.healthyThinkingStreak, accountID)
+	s.healthMu.Unlock()
+}
+
+// recordHealthyThinking 统计带有持久缺思考标记账号的连续正常思考次数；
+// 达到 defaultHealthyThinkingClearThreshold 后原子清除数据库中的持久标记并同步本地健康覆盖。
+func (s *Selector) recordHealthyThinking(ctx context.Context, credential account.Credential) (bool, int, error) {
+	if s == nil || credential.ID == 0 {
+		return false, 0, nil
+	}
+	effective := s.applyRoutingHealth(credential, time.Now().UTC())
+	if !isMissingThinkingStrike(credential.LastError) || !isMissingThinkingStrike(effective.LastError) {
+		s.resetHealthyThinkingStreak(credential.ID)
+		return false, 0, nil
+	}
+	s.healthMu.Lock()
+	if s.healthyThinkingStreak == nil {
+		s.healthyThinkingStreak = make(map[uint64]int)
+	}
+	s.healthyThinkingStreak[credential.ID]++
+	streak := s.healthyThinkingStreak[credential.ID]
+	s.healthMu.Unlock()
+	if streak < defaultHealthyThinkingClearThreshold {
+		return false, streak, nil
+	}
+	cleared, failureCount, cooldownUntil, err := s.accounts.ClearMissingThinkingStrike(ctx, credential.ID, credential.Provider)
+	if err != nil {
+		return false, streak, err
+	}
+	now := time.Now().UTC()
+	s.healthMu.Lock()
+	if s.healthyThinkingStreak[credential.ID] >= defaultHealthyThinkingClearThreshold {
+		delete(s.healthyThinkingStreak, credential.ID)
+	}
+	if cleared {
+		// 仅清除持久缺思考标记，绝不覆盖并发写入的 429 等临时失败计数或冷却截止时间。
+		if current, exists := s.healthOverrides[credential.ID]; exists && current.provider == credential.Provider {
+			if isMissingThinkingStrike(current.lastError) {
+				current.lastError = ""
+				if current.failureCount > 0 || current.cooldownUntil != nil {
+					current.lastError = "upstream failure"
+				}
+				current.updatedAt = now
+				current.expiresAt = now.Add(routingHealthOverrideTTL)
+				s.healthOverrides[credential.ID] = current
+			}
+		} else {
+			lastError := ""
+			if failureCount > 0 || cooldownUntil != nil {
+				lastError = "upstream failure"
+			}
+			s.healthOverrides[credential.ID] = routingHealthOverride{
+				provider:      credential.Provider,
+				failureCount:  max(0, failureCount),
+				cooldownUntil: cooldownUntil,
+				lastError:     lastError,
+				updatedAt:     now,
+				expiresAt:     now.Add(routingHealthOverrideTTL),
+			}
+		}
+	}
+	s.healthMu.Unlock()
+	return cleared, streak, nil
+}
+
 // markMissingThinking disables immediately when configured; otherwise it
 // cools the first no-thinking hit and disables a later hit after the cooldown.
 func (s *Selector) markMissingThinking(ctx context.Context, credential account.Credential, cooldown time.Duration, autoDisable bool) (missingThinkingPenaltyResult, error) {
+	s.resetHealthyThinkingStreak(credential.ID)
 	if cooldown <= 0 {
 		cooldown = defaultMissingThinkingCooldown
 	}
@@ -1263,6 +1315,7 @@ func (s *Selector) markMissingThinking(ctx context.Context, credential account.C
 }
 
 func (s *Selector) disableAccount(ctx context.Context, credential account.Credential) error {
+	s.resetHealthyThinkingStreak(credential.ID)
 	disabled := false
 	if _, err := s.accounts.UpdateMany(ctx, credential.Provider, []uint64{credential.ID}, repository.AccountUpdates{Enabled: &disabled}); err != nil {
 		return err
@@ -1669,6 +1722,10 @@ func (s *Selector) applyHealthInvalidation(event repository.InvalidationEvent) {
 		}
 	}
 	s.healthOverrides[event.AccountID] = value
+	if (isMissingThinkingStrike(overrideLastError) && cooldownUntil != nil) ||
+		(!isMissingThinkingStrike(overrideLastError) && (!exists || isMissingThinkingStrike(current.lastError))) {
+		delete(s.healthyThinkingStreak, event.AccountID)
+	}
 	s.healthMu.Unlock()
 }
 
@@ -2132,9 +2189,22 @@ func (s *Selector) claimAccountSlotTracked(ctx context.Context, value account.Cr
 		value = hydrated
 	}
 	s.selectionMu.Lock()
-	s.lastSelectedAt[value.ID] = time.Now().UTC()
+	selectedAt := time.Now().UTC()
+	s.lastSelectedAt[value.ID] = selectedAt
+	load := s.nodeLoadLocked(value.EgressNodeID)
+	if load != nil {
+		load.active++
+		if ctx.Value(pinnedClaimKey{}) == nil {
+			load.lastSelected = selectedAt
+		}
+	}
 	s.selectionMu.Unlock()
 	return &accountLease{Credential: value, release: func() {
+		if load != nil {
+			s.selectionMu.Lock()
+			load.active--
+			s.selectionMu.Unlock()
+		}
 		releaseSlot()
 	}}, nil
 }
@@ -2251,4 +2321,31 @@ func webTierInOrder(order []account.WebTier, tier account.WebTier) bool {
 		}
 	}
 	return false
+}
+
+// nodeLoad tracks picks and leases per egress node. Grok throttles per IP, so
+// fresh picks round-robin across nodes (least recently picked first, then
+// fewest active leases). A video job's selection lease is released before the
+// job runs, so lease counts alone would pile a creation burst onto one node;
+// the job's pinned re-acquire must not advance the round-robin clock.
+type nodeLoad struct {
+	active       int
+	lastSelected time.Time
+}
+
+type pinnedClaimKey struct{}
+
+func (s *Selector) nodeLoadLocked(nodeID uint64) *nodeLoad {
+	if nodeID == 0 {
+		return nil
+	}
+	if s.nodeLoads == nil {
+		s.nodeLoads = make(map[uint64]*nodeLoad)
+	}
+	load := s.nodeLoads[nodeID]
+	if load == nil {
+		load = &nodeLoad{}
+		s.nodeLoads[nodeID] = load
+	}
+	return load
 }

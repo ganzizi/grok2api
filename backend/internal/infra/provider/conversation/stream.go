@@ -74,6 +74,7 @@ type streamConverter struct {
 	deferSearchText        bool
 	pendingSearchText      strings.Builder
 	usage                  responseUsage
+	terminalUsageReported  bool
 	options                ResponseOptions
 	stopFilter             *anthropicStreamStopFilter
 	stopSequence           string
@@ -415,6 +416,13 @@ func (c *streamConverter) handle(event string, data []byte) error {
 		c.recordReplayOutput(response.Output)
 		response.Output = c.mergeOutputItems(response.Output)
 		c.setResponse(response)
+		if response.Usage != nil {
+			c.terminalUsageReported = true
+			// 终态实报的输出与推理计数具有权威性（包含显式 0），避免前序部分帧的非零值掩盖终态 0 推理；
+			// 其余可选字段（如 cached_tokens / cost）继续保留前序帧已合并的值。
+			c.usage.OutputTokens = response.Usage.OutputTokens
+			c.usage.OutputTokensDetails.ReasoningTokens = response.Usage.OutputTokensDetails.ReasoningTokens
+		}
 		for _, item := range response.Output {
 			if item.Type == "reasoning" {
 				if err := c.emitEncrypted(item); err != nil {
@@ -772,7 +780,9 @@ func (c *streamConverter) setResponse(value responseEnvelope) {
 	if value.CreatedAt != 0 {
 		c.created = value.CreatedAt
 	}
-	c.usage = mergeResponseUsage(c.usage, value.Usage)
+	if value.Usage != nil {
+		c.usage = mergeResponseUsage(c.usage, *value.Usage)
+	}
 }
 
 func mergeResponseUsage(current, update responseUsage) responseUsage {
@@ -861,6 +871,12 @@ func (c *streamConverter) done(status string) error {
 	var err error
 	if err := c.flushPendingReasoning(); err != nil {
 		return err
+	}
+	if !c.terminalUsageReported {
+		// 保留上游终态是否真实返回 usage 的事实，避免质量闸门将转换器补出或仅来自前序事件的 usage 误判为终态实报 0 推理。
+		if _, err := io.WriteString(c.writer, ": grok2api-usage-omitted\n\n"); err != nil {
+			return err
+		}
 	}
 	if c.operation == OperationChat {
 		err = c.doneChat(status)
