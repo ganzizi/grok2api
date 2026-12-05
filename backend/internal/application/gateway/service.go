@@ -1613,7 +1613,14 @@ attemptLoop:
 		if response.StatusCode >= 200 && response.StatusCode < 300 {
 			s.selector.markSuccess(ctx, credential, lease.QuotaProbe)
 			if qualityHoldEnabled {
-				replay, verdict, peekUsage, _, peekErr := peekQualityStreamWithFlag(ctx, response.Body, qualityProtocolForOperation(operation), holdCfg, qualityPeekFlags{ZeroReasoningFinal: zeroReasoningFinal, ToolLoop: agentToolLoop})
+				var attemptFirstDelta time.Time
+				var attemptSignals QualityStreamSignals
+				replay, verdict, peekUsage, _, peekErr := peekQualityStreamWithFlag(ctx, response.Body, qualityProtocolForOperation(operation), holdCfg, qualityPeekFlags{
+					ZeroReasoningFinal: zeroReasoningFinal,
+					ToolLoop:           agentToolLoop,
+					ObserveFirstDelta:  func(at time.Time) { attemptFirstDelta = at },
+					ObserveVerdict:     func(sig QualityStreamSignals) { attemptSignals = sig },
+				})
 				if peekErr != nil {
 					if replay != nil {
 						_ = replay.Close()
@@ -1654,6 +1661,18 @@ attemptLoop:
 					hasNextAccount = selection != nil && selection.hasAvailableCandidate(excluded, !quotaProbeAttempted)
 				}
 				commit := CommitQualityHold(verdict, qualityAccountAttempts-1, holdCfg.MaxAttempts, hasNextAccount, holdCfg.OnExhausted)
+				if commit.KeepBody {
+					if attemptSignals.HasToolCall && attemptSignals.ReasoningTokens == 0 {
+						// A zero-reasoning tool call has no meaningful generation
+						// window; leave audit tokens per second unset
+						firstToken.disable()
+					} else if !attemptFirstDelta.IsZero() {
+						// A held prefix is flushed only when the gate decides. Record
+						// the upstream first-delta time so audit TPS still reflects
+						// generation
+						firstToken.markAt(attemptFirstDelta)
+					}
+				}
 				if verdict == QualityWithhold {
 					cooldown := holdCfg.AccountCooldown
 					autoDisable := holdCfg.AutoDisable

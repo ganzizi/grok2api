@@ -103,9 +103,10 @@ type firstByteReadCloser struct {
 }
 
 type firstTokenTimer struct {
-	started time.Time
-	once    sync.Once
-	encoded atomic.Int64
+	started  time.Time
+	once     sync.Once
+	encoded  atomic.Int64
+	disabled atomic.Bool
 }
 
 func newFirstTokenTimer(started time.Time) *firstTokenTimer {
@@ -113,17 +114,28 @@ func newFirstTokenTimer(started time.Time) *firstTokenTimer {
 }
 
 func (t *firstTokenTimer) mark() {
+	t.markAt(time.Now())
+}
+
+func (t *firstTokenTimer) markAt(at time.Time) {
 	if t == nil {
 		return
 	}
 	t.once.Do(func() {
-		elapsedMS := max(int64(0), time.Since(t.started).Milliseconds())
+		elapsedMS := max(int64(0), at.Sub(t.started).Milliseconds())
 		t.encoded.Store(elapsedMS + 1)
 	})
 }
 
-func (t *firstTokenTimer) milliseconds() *int64 {
+func (t *firstTokenTimer) disable() {
 	if t == nil {
+		return
+	}
+	t.disabled.Store(true)
+}
+
+func (t *firstTokenTimer) milliseconds() *int64 {
+	if t == nil || t.disabled.Load() {
 		return nil
 	}
 	encoded := t.encoded.Load()

@@ -87,6 +87,60 @@ func TestCurrentLongResponsesOrdinaryZeroReasoningTextStillWithholds(t *testing.
 	}
 }
 
+func TestObserveQualityChunkReportsFirstGenerationDeltaOnce(t *testing.T) {
+	t.Parallel()
+	marks := 0
+	state := qualityScanState{protocol: qualityProtocolResponses, onFirstDelta: func(time.Time) { marks++ }}
+	ObserveQualityChunk(&state, []byte(sse(`data: {"type":"response.function_call_arguments.delta","delta":"{}"}`)))
+	ObserveQualityChunk(&state, []byte(sse(`data: {"type":"response.output_text.delta","delta":"answer"}`)))
+	if marks != 1 {
+		t.Fatalf("first delta marks = %d, want 1", marks)
+	}
+}
+
+func TestFirstTokenTimerMarkAtKeepsFirstTimestamp(t *testing.T) {
+	t.Parallel()
+	started := time.Now().Add(-2 * time.Second)
+	timer := newFirstTokenTimer(started)
+	timer.markAt(started.Add(500 * time.Millisecond))
+	timer.mark()
+	value := timer.milliseconds()
+	if value == nil || *value < 450 || *value > 650 {
+		t.Fatalf("first token ms = %v, want about 500", value)
+	}
+}
+
+func TestFirstTokenTimerDisableHidesValue(t *testing.T) {
+	t.Parallel()
+	timer := newFirstTokenTimer(time.Now())
+	timer.mark()
+	timer.disable()
+	if timer.milliseconds() != nil {
+		t.Fatal("disabled timer must not report first token")
+	}
+}
+
+func TestPeekQualityStreamReportsVerdictSignals(t *testing.T) {
+	t.Parallel()
+	var got QualityStreamSignals
+	body := io.NopCloser(strings.NewReader(sse(
+		`data: {"type":"response.output_item.added","item":{"type":"function_call","name":"exec_command"}}`,
+		`data: {"type":"response.completed","response":{"usage":{"output_tokens":12,"output_tokens_details":{"reasoning_tokens":0}}}}`,
+	)))
+	flags := qualityPeekFlags{ToolLoop: true, ObserveVerdict: func(sig QualityStreamSignals) { got = sig }}
+	replay, verdict, _, _, err := peekQualityStreamWithFlag(context.Background(), body, qualityProtocolResponses, QualityRetryRuntime{MinOutputTokens: 8, HoldTimeout: time.Second}, flags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer replay.Close()
+	if verdict != QualityDeliver {
+		t.Fatalf("verdict = %s", verdict)
+	}
+	if !got.HasToolCall || !got.Completed || got.ReasoningTokens != 0 {
+		t.Fatalf("signals = %#v", got)
+	}
+}
+
 func TestClassifyQualityHold(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
@@ -106,6 +160,7 @@ func TestClassifyQualityHold(t *testing.T) {
 		{name: "tool loop hold expiry with enough waits", sig: QualityStreamSignals{ToolLoop: true, VisibleTokens: 64, HoldExpired: true}, want: QualityWait},
 		{name: "tool loop terminal text without call withholds", sig: QualityStreamSignals{ToolLoop: true, VisibleTokens: 64, Terminal: true}, want: QualityWithhold},
 		{name: "tool loop completed tool call delivers", sig: QualityStreamSignals{ToolLoop: true, HasToolCall: true, VisibleTokens: 64, Terminal: true, Completed: true}, want: QualityDeliver},
+		{name: "non agent completed tool call withholds", sig: QualityStreamSignals{HasToolCall: true, VisibleTokens: 64, Terminal: true, Completed: true}, want: QualityWithhold},
 		{name: "tool loop completed tool call with fake encrypted dump withholds", sig: QualityStreamSignals{ToolLoop: true, HasToolCall: true, VisibleTokens: 64, EncryptedBytes: 300, FirstVisible: true, VisibleFlushMS: 100, Terminal: true, Completed: true}, want: QualityWithhold},
 		{name: "stub midstream waits even with enough visible", sig: QualityStreamSignals{ReasoningStarted: true, VisibleTokens: 64}, want: QualityWait},
 		{name: "stub hold expiry with enough visible withholds", sig: QualityStreamSignals{ReasoningStarted: true, VisibleTokens: 64, HoldExpired: true}, want: QualityWithhold},
