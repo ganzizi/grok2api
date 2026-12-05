@@ -286,8 +286,16 @@ func qualityIsCipherDrool(sig QualityStreamSignals, minOutput int64) bool {
 	return false
 }
 
+func qualityZeroReasoningBare(sig QualityStreamSignals) bool {
+	return !sig.HasReasoningDelta && sig.ReasoningTokens == 0 && sig.EncryptedBytes == 0
+}
+
 func qualityZeroReasoningFinalCandidate(sig QualityStreamSignals) bool {
-	return sig.ZeroReasoningFinal && !sig.HasReasoningDelta && sig.ReasoningTokens == 0 && sig.EncryptedBytes == 0
+	return sig.ZeroReasoningFinal && !sig.HasToolCall && qualityZeroReasoningBare(sig)
+}
+
+func qualityZeroReasoningToolCallCandidate(sig QualityStreamSignals) bool {
+	return sig.HasToolCall && qualityZeroReasoningBare(sig)
 }
 
 // ClassifyQualityHold decides whether a held stream may be forwarded.
@@ -296,13 +304,17 @@ func ClassifyQualityHold(sig QualityStreamSignals, minOutput int64) QualityVerdi
 		minOutput = defaultQualityMinOutput
 	}
 	if qualityZeroReasoningFinalCandidate(sig) {
-		// A zero-reasoning tool-result turn may continue with a completed tool call
-		if sig.Completed && (sig.VisibleTokens > 0 || sig.HasToolCall) {
+		if sig.Completed && sig.VisibleTokens > 0 {
 			return QualityDeliver
 		}
 		if !sig.Terminal && !sig.HoldExpired {
 			return QualityWait
 		}
+	}
+	// A completed tool call is actionable agent output even when the provider
+	// reports no reasoning for the turn
+	if sig.Completed && qualityZeroReasoningToolCallCandidate(sig) {
+		return QualityDeliver
 	}
 	if qualityIsBurstDump(sig, minOutput) || qualityIsCipherDrool(sig, minOutput) || qualityIsFakeEncryptedDump(sig, minOutput) || qualityIsFastReasoningRatioDump(sig) {
 		return QualityWithhold

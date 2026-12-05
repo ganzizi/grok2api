@@ -55,9 +55,9 @@ func TestCurrentLongResponsesZeroReasoningToolCallVerdicts(t *testing.T) {
 		finalEvent         string
 		want               QualityVerdict
 	}{
-		{name: "completed tool result final delivers", zeroReasoningFinal: true, finalEvent: "response.completed", want: QualityDeliver},
-		{name: "ordinary completed tool call withholds", finalEvent: "response.completed", want: QualityWithhold},
-		{name: "incomplete tool result final withholds", zeroReasoningFinal: true, finalEvent: "response.incomplete", want: QualityWithhold},
+		{name: "completed tool call delivers with tool result tail", zeroReasoningFinal: true, finalEvent: "response.completed", want: QualityDeliver},
+		{name: "completed tool call delivers with developer tail", finalEvent: "response.completed", want: QualityDeliver},
+		{name: "incomplete tool call withholds", zeroReasoningFinal: true, finalEvent: "response.incomplete", want: QualityWithhold},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -71,6 +71,18 @@ func TestCurrentLongResponsesZeroReasoningToolCallVerdicts(t *testing.T) {
 				t.Fatalf("verdict = %s, want %s", verdict, test.want)
 			}
 		})
+	}
+}
+
+func TestCurrentLongResponsesOrdinaryZeroReasoningTextStillWithholds(t *testing.T) {
+	t.Parallel()
+	state := qualityScanState{protocol: qualityProtocolResponses}
+	ObserveQualityChunk(&state, []byte(sse(
+		`data: {"type":"response.output_text.delta","delta":"`+strings.Repeat("answer ", 20)+`"}`,
+		`data: {"type":"response.completed","response":{"usage":{"output_tokens":20,"output_tokens_details":{"reasoning_tokens":0}}}}`,
+	)))
+	if verdict := ClassifyQualityHold(state.signals(), 8); verdict != QualityWithhold {
+		t.Fatalf("verdict = %s, want %s", verdict, QualityWithhold)
 	}
 }
 
@@ -987,7 +999,7 @@ func TestPeekQualityStreamZeroReasoningToolCallDelivers(t *testing.T) {
 		`data: {"type":"response.function_call_arguments.delta","delta":"{\"cmd\":\"ls\"}"}`,
 		`data: {"type":"response.completed","response":{"usage":{"input_tokens":65536,"output_tokens":12,"output_tokens_details":{"reasoning_tokens":0}}}}`,
 	)))
-	replay, verdict, usage, _, err := peekQualityStreamWithFlag(context.Background(), body, qualityProtocolResponses, QualityRetryRuntime{MinOutputTokens: 8, HoldTimeout: time.Second}, true)
+	replay, verdict, usage, _, err := peekQualityStreamWithFlag(context.Background(), body, qualityProtocolResponses, QualityRetryRuntime{MinOutputTokens: 8, HoldTimeout: time.Second}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
