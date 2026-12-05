@@ -47,15 +47,30 @@ func TestCurrentLongResponsesZeroReasoningCompletedFinalDelivers(t *testing.T) {
 	}
 }
 
-func TestCurrentLongResponsesToolCallStillWithholds(t *testing.T) {
+func TestCurrentLongResponsesZeroReasoningToolCallVerdicts(t *testing.T) {
 	t.Parallel()
-	state := qualityScanState{protocol: qualityProtocolResponses, zeroReasoningFinal: true}
-	ObserveQualityChunk(&state, []byte(sse(
-		`data: {"type":"response.output_item.added","item":{"type":"function_call","name":"shell"}}`,
-		`data: {"type":"response.completed","response":{"usage":{"output_tokens":20,"output_tokens_details":{"reasoning_tokens":0}}}}`,
-	)))
-	if verdict := ClassifyQualityHold(state.signals(), 8); verdict == QualityDeliver {
-		t.Fatal("zero-reasoning tool-call response must not use final-answer exemption")
+	tests := []struct {
+		name               string
+		zeroReasoningFinal bool
+		finalEvent         string
+		want               QualityVerdict
+	}{
+		{name: "completed tool result final delivers", zeroReasoningFinal: true, finalEvent: "response.completed", want: QualityDeliver},
+		{name: "ordinary completed tool call withholds", finalEvent: "response.completed", want: QualityWithhold},
+		{name: "incomplete tool result final withholds", zeroReasoningFinal: true, finalEvent: "response.incomplete", want: QualityWithhold},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			state := qualityScanState{protocol: qualityProtocolResponses, zeroReasoningFinal: test.zeroReasoningFinal}
+			ObserveQualityChunk(&state, []byte(sse(
+				`data: {"type":"response.output_item.added","item":{"type":"function_call","name":"shell"}}`,
+				`data: {"type":"`+test.finalEvent+`","response":{"usage":{"output_tokens":20,"output_tokens_details":{"reasoning_tokens":0}}}}`,
+			)))
+			if verdict := ClassifyQualityHold(state.signals(), 8); verdict != test.want {
+				t.Fatalf("verdict = %s, want %s", verdict, test.want)
+			}
+		})
 	}
 }
 
@@ -962,6 +977,23 @@ func TestPeekQualityStreamWithholdsNoThinkEnough(t *testing.T) {
 	}
 	if usage.ReasoningTokens != 0 || usage.OutputTokens < 32 {
 		t.Fatalf("usage=%#v", usage)
+	}
+}
+
+func TestPeekQualityStreamZeroReasoningToolCallDelivers(t *testing.T) {
+	t.Parallel()
+	body := io.NopCloser(strings.NewReader(sse(
+		`data: {"type":"response.output_item.added","item":{"type":"function_call","name":"exec_command"}}`,
+		`data: {"type":"response.function_call_arguments.delta","delta":"{\"cmd\":\"ls\"}"}`,
+		`data: {"type":"response.completed","response":{"usage":{"input_tokens":65536,"output_tokens":12,"output_tokens_details":{"reasoning_tokens":0}}}}`,
+	)))
+	replay, verdict, usage, _, err := peekQualityStreamWithFlag(context.Background(), body, qualityProtocolResponses, QualityRetryRuntime{MinOutputTokens: 8, HoldTimeout: time.Second}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer replay.Close()
+	if verdict != QualityDeliver {
+		t.Fatalf("verdict=%s usage=%#v", verdict, usage)
 	}
 }
 

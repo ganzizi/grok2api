@@ -287,7 +287,7 @@ func qualityIsCipherDrool(sig QualityStreamSignals, minOutput int64) bool {
 }
 
 func qualityZeroReasoningFinalCandidate(sig QualityStreamSignals) bool {
-	return sig.ZeroReasoningFinal && !sig.HasToolCall && !sig.HasReasoningDelta && sig.ReasoningTokens == 0 && sig.EncryptedBytes == 0
+	return sig.ZeroReasoningFinal && !sig.HasReasoningDelta && sig.ReasoningTokens == 0 && sig.EncryptedBytes == 0
 }
 
 // ClassifyQualityHold decides whether a held stream may be forwarded.
@@ -296,7 +296,8 @@ func ClassifyQualityHold(sig QualityStreamSignals, minOutput int64) QualityVerdi
 		minOutput = defaultQualityMinOutput
 	}
 	if qualityZeroReasoningFinalCandidate(sig) {
-		if sig.Completed && sig.VisibleTokens > 0 {
+		// A zero-reasoning tool-result turn may continue with a completed tool call
+		if sig.Completed && (sig.VisibleTokens > 0 || sig.HasToolCall) {
 			return QualityDeliver
 		}
 		if !sig.Terminal && !sig.HoldExpired {
