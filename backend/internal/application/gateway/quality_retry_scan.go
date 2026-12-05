@@ -39,6 +39,9 @@ type qualityScanState struct {
 	usage                           Usage
 	responseID                      string
 	terminal                        bool
+	completed                       bool
+	hasToolCall                     bool
+	zeroReasoningFinal              bool
 	holdExpired                     bool
 	firstVisibleAt                  time.Time
 }
@@ -159,20 +162,23 @@ func (s *qualityScanState) signals() QualityStreamSignals {
 		flushMS = time.Since(s.firstVisibleAt).Milliseconds()
 	}
 	return QualityStreamSignals{
-		HasThinking:       hasThinking,
-		HasReasoningDelta: s.hasThinking,
-		PlaintextThinking: s.hasThinking,
-		ReasoningStarted:  s.reasoningStarted || hasThinking,
-		VisibleTokens:     visible,
-		ReasoningTokens:   reasoningTokens,
-		OutputTokens:      output,
-		EncryptedBytes:    s.encryptedBytes,
-		EncryptedFloor:    floor,
-		UsageReported:     s.usage.Reported,
-		FirstVisible:      firstVisible,
-		VisibleFlushMS:    flushMS,
-		Terminal:          s.terminal,
-		HoldExpired:       s.holdExpired,
+		HasThinking:        hasThinking,
+		HasReasoningDelta:  s.hasThinking,
+		PlaintextThinking:  s.hasThinking,
+		ReasoningStarted:   s.reasoningStarted || hasThinking,
+		VisibleTokens:      visible,
+		ReasoningTokens:    reasoningTokens,
+		OutputTokens:       output,
+		EncryptedBytes:     s.encryptedBytes,
+		EncryptedFloor:     floor,
+		UsageReported:      s.usage.Reported,
+		FirstVisible:       firstVisible,
+		VisibleFlushMS:     flushMS,
+		Terminal:           s.terminal,
+		HoldExpired:        s.holdExpired,
+		HasToolCall:        s.hasToolCall,
+		ZeroReasoningFinal: s.zeroReasoningFinal,
+		Completed:          s.completed,
 	}
 }
 
@@ -342,7 +348,10 @@ func observeQualityResponses(state *qualityScanState, payload []byte) {
 		return
 	}
 	switch event.Type {
-	case "response.completed", "response.incomplete", "response.failed":
+	case "response.completed":
+		state.terminal = true
+		state.completed = true
+	case "response.incomplete", "response.failed":
 		state.terminal = true
 	case "response.reasoning_text.delta", "response.reasoning_summary_text.delta":
 		if strings.TrimSpace(event.Delta) != "" {
@@ -356,6 +365,7 @@ func observeQualityResponses(state *qualityScanState, payload []byte) {
 			noteVisibleContent(state, event.Delta)
 		}
 	case "response.function_call_arguments.delta", "response.custom_tool_call_input.delta", "response.mcp_call_arguments.delta":
+		state.hasToolCall = true
 		if event.Delta != "" {
 			state.semanticOutput = true
 		}
@@ -412,6 +422,7 @@ func observeQualityResponsesOutputItem(state *qualityScanState, item qualityResp
 		// Function, shell, MCP and other call items are meaningful output even
 		// when the provider omits usage and argument-delta events.
 		state.semanticOutput = true
+		state.hasToolCall = true
 	}
 	return visibleRunes
 }
@@ -497,6 +508,10 @@ func noteVisibleContent(state *qualityScanState, text string) {
 }
 
 func peekQualityStream(ctx context.Context, body io.ReadCloser, protocol string, cfg QualityRetryRuntime) (io.ReadCloser, QualityVerdict, Usage, string, error) {
+	return peekQualityStreamWithFlag(ctx, body, protocol, cfg, false)
+}
+
+func peekQualityStreamWithFlag(ctx context.Context, body io.ReadCloser, protocol string, cfg QualityRetryRuntime, zeroReasoningFinal bool) (io.ReadCloser, QualityVerdict, Usage, string, error) {
 	cfg = normalizeQualityRetry(cfg)
 	if body == nil {
 		return io.NopCloser(bytes.NewReader(nil)), QualityWait, Usage{}, "", errQualityEmptyStream
@@ -506,6 +521,7 @@ func peekQualityStream(ctx context.Context, body io.ReadCloser, protocol string,
 		protocol:                        protocol,
 		minEncryptedBytes:               cfg.MinEncryptedBytes,
 		encryptedBytesPerReasoningToken: cfg.EncryptedBytesPerReasoningToken,
+		zeroReasoningFinal:              zeroReasoningFinal,
 	}
 	var held bytes.Buffer
 	holdTimer := time.NewTimer(cfg.HoldTimeout)

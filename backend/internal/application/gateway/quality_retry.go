@@ -83,17 +83,20 @@ type QualityStreamSignals struct {
 	// ReasoningStarted is an empty reasoning item or the Chat SSE stub
 	// `: grok2api-reasoning-start`. That is not proof of thinking: 降智
 	// still emits the stub, then dumps visible tokens with usage 0.
-	ReasoningStarted bool
-	VisibleTokens    int64
-	ReasoningTokens  int64
-	OutputTokens     int64
-	EncryptedBytes   int
-	EncryptedFloor   int64
-	UsageReported    bool
-	FirstVisible     bool
-	VisibleFlushMS   int64
-	Terminal         bool
-	HoldExpired      bool
+	ReasoningStarted   bool
+	VisibleTokens      int64
+	ReasoningTokens    int64
+	OutputTokens       int64
+	EncryptedBytes     int
+	EncryptedFloor     int64
+	UsageReported      bool
+	FirstVisible       bool
+	VisibleFlushMS     int64
+	Terminal           bool
+	HoldExpired        bool
+	HasToolCall        bool
+	ZeroReasoningFinal bool
+	Completed          bool
 }
 
 // QualityVerdict is the hold decision for one upstream stream.
@@ -283,10 +286,22 @@ func qualityIsCipherDrool(sig QualityStreamSignals, minOutput int64) bool {
 	return false
 }
 
+func qualityZeroReasoningFinalCandidate(sig QualityStreamSignals) bool {
+	return sig.ZeroReasoningFinal && !sig.HasToolCall && !sig.HasReasoningDelta && sig.ReasoningTokens == 0 && sig.EncryptedBytes == 0
+}
+
 // ClassifyQualityHold decides whether a held stream may be forwarded.
 func ClassifyQualityHold(sig QualityStreamSignals, minOutput int64) QualityVerdict {
 	if minOutput <= 0 {
 		minOutput = defaultQualityMinOutput
+	}
+	if qualityZeroReasoningFinalCandidate(sig) {
+		if sig.Completed && sig.VisibleTokens > 0 {
+			return QualityDeliver
+		}
+		if !sig.Terminal && !sig.HoldExpired {
+			return QualityWait
+		}
 	}
 	if qualityIsBurstDump(sig, minOutput) || qualityIsCipherDrool(sig, minOutput) || qualityIsFakeEncryptedDump(sig, minOutput) || qualityIsFastReasoningRatioDump(sig) {
 		return QualityWithhold
@@ -441,7 +456,25 @@ func CommitQualityHold(verdict QualityVerdict, qualityAttempt, maxAttempts int, 
 	}
 }
 
-func shouldHoldQualityStream(input Input, ownership *inferencedomain.ResponseOwnership, route modeldomain.Route, operation audit.Operation, cfg QualityRetryRuntime) bool {
+type qualityRequestFacts struct {
+	reasoningDisabled         bool
+	toolResultFinal           bool
+	replayUnsafeHostedTooling bool
+}
+
+func inspectQualityRequest(body []byte, operation audit.Operation) qualityRequestFacts {
+	var payload map[string]any
+	if json.Unmarshal(body, &payload) != nil || payload == nil {
+		return qualityRequestFacts{}
+	}
+	return qualityRequestFacts{
+		reasoningDisabled:         qualityRequestDisablesReasoningPayload(payload),
+		toolResultFinal:           qualityToolResultFinalPayload(payload, operation),
+		replayUnsafeHostedTooling: qualityRequestHasReplayUnsafeHostedToolsPayload(payload),
+	}
+}
+
+func qualityHoldRequestEligible(input Input, route modeldomain.Route, operation audit.Operation, cfg QualityRetryRuntime) bool {
 	if !cfg.Enabled || !input.Streaming || input.ForcedEgressNodeID != 0 || input.skipQualityHold {
 		return false
 	}
@@ -450,18 +483,26 @@ func shouldHoldQualityStream(input Input, ownership *inferencedomain.ResponseOwn
 	default:
 		return false
 	}
+	return route.Provider == accountdomain.ProviderBuild
+}
+
+func shouldHoldQualityStream(input Input, ownership *inferencedomain.ResponseOwnership, route modeldomain.Route, operation audit.Operation, cfg QualityRetryRuntime) bool {
+	return shouldHoldQualityStreamWithFacts(input, ownership, route, operation, cfg, inspectQualityRequest(input.Body, operation))
+}
+
+func shouldHoldQualityStreamWithFacts(input Input, ownership *inferencedomain.ResponseOwnership, route modeldomain.Route, operation audit.Operation, cfg QualityRetryRuntime, facts qualityRequestFacts) bool {
+	if !qualityHoldRequestEligible(input, route, operation, cfg) {
+		return false
+	}
 	// The sidecar manages Build egress only. Keep Console streaming on its
 	// native path so the Build-specific quality policy cannot reject valid
 	// Console reasoning responses.
-	if route.Provider != accountdomain.ProviderBuild {
-		return false
-	}
 	// TUI always declares tools (including hosted web_search / image jobs) and
-	// follow-ups carry previous_response_id. Skipping either let 0-thinking
+	// follow-ups carry previous_response_id. Skipping either lets 0-thinking
 	// dumps through on the common agent loop. Keep holding; the attempt loop
 	// unpins after the first missing-thinking hit. Skip only when the request
 	// explicitly disables reasoning.
-	if qualityRequestDisablesReasoning(input.Body) {
+	if facts.reasoningDisabled {
 		return false
 	}
 	if modeldomain.SupportsReasoningForProvider(route.Provider, input.PublicModel) {
@@ -476,7 +517,11 @@ func shouldHoldQualityStream(input Input, ownership *inferencedomain.ResponseOwn
 // rejected. Both may be held, audited, and penalized, but neither is replayed
 // on another account.
 func canReplayQualityHoldAcrossAccounts(input Input, ownership *inferencedomain.ResponseOwnership) bool {
-	return ownership == nil && !qualityRequestHasReplayUnsafeHostedTools(input.Body)
+	return canReplayQualityHoldAcrossAccountsWithFacts(input, ownership, inspectQualityRequest(input.Body, audit.OperationResponses))
+}
+
+func canReplayQualityHoldAcrossAccountsWithFacts(_ Input, ownership *inferencedomain.ResponseOwnership, facts qualityRequestFacts) bool {
+	return ownership == nil && !facts.replayUnsafeHostedTooling
 }
 
 func qualityRequestHasReplayUnsafeHostedTools(body []byte) bool {
@@ -484,6 +529,10 @@ func qualityRequestHasReplayUnsafeHostedTools(body []byte) bool {
 	if json.Unmarshal(body, &payload) != nil || payload == nil {
 		return false
 	}
+	return qualityRequestHasReplayUnsafeHostedToolsPayload(payload)
+}
+
+func qualityRequestHasReplayUnsafeHostedToolsPayload(payload map[string]any) bool {
 	if raw, exists := payload["web_search_options"]; exists && raw != nil {
 		return true
 	}
@@ -552,32 +601,57 @@ func jsonNodeString(value any) string {
 }
 
 func qualityRequestDisablesReasoning(body []byte) bool {
-	var payload map[string]json.RawMessage
-	if json.Unmarshal(body, &payload) != nil {
+	var payload map[string]any
+	if json.Unmarshal(body, &payload) != nil || payload == nil {
 		return false
 	}
-	if jsonStringEquals(payload["reasoning_effort"], modeldomain.ReasoningEffortNone) {
+	return qualityRequestDisablesReasoningPayload(payload)
+}
+
+func qualityRequestDisablesReasoningPayload(payload map[string]any) bool {
+	if jsonNodeString(payload["reasoning_effort"]) == jsonNodeString(modeldomain.ReasoningEffortNone) {
 		return true
 	}
 	for _, key := range []string{"reasoning", "output_config", "thinking"} {
-		var nested map[string]json.RawMessage
-		if json.Unmarshal(payload[key], &nested) != nil {
+		nested, ok := payload[key].(map[string]any)
+		if !ok {
 			continue
 		}
-		if jsonStringEquals(nested["effort"], modeldomain.ReasoningEffortNone) || jsonStringEquals(nested["type"], "disabled") {
+		if jsonNodeString(nested["effort"]) == jsonNodeString(modeldomain.ReasoningEffortNone) || jsonNodeString(nested["type"]) == "disabled" {
 			return true
 		}
-		var budget int64
-		if raw, ok := nested["budget_tokens"]; ok && json.Unmarshal(raw, &budget) == nil && budget == 0 {
+		if budget, ok := nested["budget_tokens"].(float64); ok && budget == 0 {
 			return true
 		}
 	}
-	return jsonStringEquals(payload["thinking"], "disabled")
+	return jsonNodeString(payload["thinking"]) == "disabled"
 }
 
-func jsonStringEquals(raw json.RawMessage, want string) bool {
-	var value string
-	return json.Unmarshal(raw, &value) == nil && strings.EqualFold(strings.TrimSpace(value), want)
+func qualityToolResultFinal(body []byte, operation audit.Operation) bool {
+	if operation != audit.OperationResponses {
+		return false
+	}
+	var payload map[string]any
+	if json.Unmarshal(body, &payload) != nil || payload == nil {
+		return false
+	}
+	return qualityToolResultFinalPayload(payload, operation)
+}
+
+func qualityToolResultFinalPayload(payload map[string]any, operation audit.Operation) bool {
+	if operation != audit.OperationResponses {
+		return false
+	}
+	items, ok := payload["input"].([]any)
+	if !ok || len(items) == 0 {
+		return false
+	}
+	last, ok := items[len(items)-1].(map[string]any)
+	if !ok {
+		return false
+	}
+	itemType := jsonNodeString(last["type"])
+	return itemType == "function_call_output" || itemType == "custom_tool_call_output"
 }
 
 func (s *Service) applyMissingThinkingPenalty(ctx context.Context, requestID string, credential accountdomain.Credential, cooldown time.Duration, autoDisable bool) {

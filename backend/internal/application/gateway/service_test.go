@@ -156,6 +156,86 @@ func (r *etagSyncResolver) GetByProviderUpstream(context.Context, account.Provid
 	return modeldomain.Route{}, repository.ErrNotFound
 }
 
+func TestGatewayDeliversCompletedToolResultWithoutQualityRetry(t *testing.T) {
+	ctx := context.Background()
+	database, err := relational.OpenSQLite(ctx, filepath.Join(t.TempDir(), "tool-result-quality.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if err := database.InitializeSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+	accountRepo := relational.NewAccountRepository(database)
+	modelRepo := relational.NewModelRepository(database)
+	auditRepo := relational.NewAuditRepository(database)
+	keyRepo := relational.NewClientKeyRepository(database)
+	responseRepo := relational.NewResponseRepository(database)
+	credential, _, err := accountRepo.UpsertByIdentity(ctx, account.Credential{
+		Provider: account.ProviderBuild, Name: "tool-final", SourceKey: "tool-final",
+		EncryptedAccessToken: "access", ExpiresAt: time.Now().Add(time.Hour), Enabled: true,
+		AuthStatus: account.AuthStatusActive, MaxConcurrent: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := modelRepo.UpsertDiscovered(ctx, account.ProviderBuild, []string{"grok-test"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := modelRepo.ReplaceAccountCapabilities(ctx, credential.ID, []string{"grok-test"}, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	clientKey, err := keyRepo.Create(ctx, clientkey.Key{
+		Name: "tool-final-key", Prefix: "tool-final", SecretHash: strings.Repeat("a", 64),
+		EncryptedSecret: "encrypted", Enabled: true, RPMLimit: 120, MaxConcurrent: 4,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter := &failoverAdapter{
+		reasoningEffort: "xhigh",
+		responseBody: sse(
+			`data: {"type":"response.output_text.delta","delta":"final answer"}`,
+			`data: {"type":"response.completed","response":{"id":"resp-tool-final","usage":{"output_tokens":20,"output_tokens_details":{"reasoning_tokens":0}}}}`,
+		),
+	}
+	registry := provider.NewRegistry(adapter)
+	sticky := memory.NewStickyStore()
+	selector := NewSelector(accountRepo, memory.NewConcurrencyLimiter(), sticky, registry, time.Hour, time.Second, time.Minute)
+	service := NewService(
+		modelRepo, auditRepo,
+		accountapp.NewService(accountRepo, auditRepo, memory.NewDeviceSessionStore(), sticky, registry, testCipher(t), nil),
+		clientkeyapp.NewService(nil, nil, nil, 60, 4, nil), registry, selector, responseRepo, 2,
+	)
+	service.UpdateQualityRetry(QualityRetryRuntime{
+		Enabled: true, MaxAttempts: 2, HoldTimeout: time.Second, MinOutputTokens: 8,
+		OnExhausted: qualityRetryFailClosed,
+	})
+	result, err := service.CreateResponse(ctx, Input{
+		RequestID: "tool-final-request", ClientKey: clientKey, PublicModel: "grok-test", Streaming: true,
+		Body: []byte(`{"model":"grok-test","stream":true,"reasoning":{"effort":"xhigh"},"input":[{"type":"function_call_output","call_id":"call_1","output":"done"}]}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(result.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result.Finalize(Usage{Reported: true, OutputTokens: 20}, "resp-tool-final", "")
+	_ = result.Body.Close()
+	if !strings.Contains(string(body), "response.completed") {
+		t.Fatalf("response body = %q", body)
+	}
+	if len(adapter.attempts) != 1 {
+		t.Fatalf("quality retry rotated accounts = %#v", adapter.attempts)
+	}
+	logs, total, err := auditRepo.List(ctx, 0, 10)
+	if err != nil || total != 1 || logs[0].ErrorCode != "" || logs[0].StatusCode != http.StatusOK {
+		t.Fatalf("audit = %#v total=%d err=%v", logs, total, err)
+	}
+}
+
 func TestGatewayFailsOverBeforeReturningBody(t *testing.T) {
 	ctx := context.Background()
 	database, err := relational.OpenSQLite(ctx, filepath.Join(t.TempDir(), "gateway.db"))
@@ -2880,6 +2960,7 @@ type failoverAdapter struct {
 	lastOperation          string
 	reasoningEffort        string
 	forwardedModels        []string
+	responseBody           string
 	resourceStatus         int
 	transportErrorIDs      map[uint64]error
 }
@@ -4900,6 +4981,7 @@ func (a *failoverAdapter) ForwardResponse(_ context.Context, request provider.Re
 	a.lastGrokTurnIndex = request.GrokTurnIndex
 	a.lastOperation = request.Operation
 	resourceStatus := a.resourceStatus
+	responseBody := a.responseBody
 	transportErr := a.transportErrorIDs[request.Credential.ID]
 	a.mu.Unlock()
 	if transportErr != nil {
@@ -4907,6 +4989,9 @@ func (a *failoverAdapter) ForwardResponse(_ context.Context, request provider.Re
 	}
 	status, body := http.StatusOK, "ok"
 	header := make(http.Header)
+	if responseBody != "" {
+		body = responseBody
+	}
 	if request.Method != http.MethodPost && resourceStatus != 0 {
 		status, body = resourceStatus, "missing"
 	} else if request.Credential.ID == a.firstID || a.failureIDs[request.Credential.ID] {

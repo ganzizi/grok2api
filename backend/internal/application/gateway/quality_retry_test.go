@@ -27,6 +27,38 @@ import (
 	neterrorpkg "github.com/chenyme/grok2api/backend/internal/pkg/neterror"
 )
 
+func TestCurrentLongResponsesToolResultIsEligibleForFinalQualityExemption(t *testing.T) {
+	t.Parallel()
+	body := []byte(`{"model":"grok-4.6","input":[{"type":"function_call_output","call_id":"call_1","output":"tool result"}]}`)
+	if !qualityToolResultFinal(body, audit.OperationResponses) {
+		t.Fatal("Responses tool-result follow-up must be identified as a final-quality candidate")
+	}
+}
+
+func TestCurrentLongResponsesZeroReasoningCompletedFinalDelivers(t *testing.T) {
+	t.Parallel()
+	state := qualityScanState{protocol: qualityProtocolResponses, zeroReasoningFinal: true}
+	ObserveQualityChunk(&state, []byte(sse(
+		`data: {"type":"response.output_text.delta","delta":"final answer"}`,
+		`data: {"type":"response.completed","response":{"usage":{"output_tokens":20,"output_tokens_details":{"reasoning_tokens":0}}}}`,
+	)))
+	if verdict := ClassifyQualityHold(state.signals(), 8); verdict != QualityDeliver {
+		t.Fatalf("zero-reasoning completed final verdict = %s, want %s", verdict, QualityDeliver)
+	}
+}
+
+func TestCurrentLongResponsesToolCallStillWithholds(t *testing.T) {
+	t.Parallel()
+	state := qualityScanState{protocol: qualityProtocolResponses, zeroReasoningFinal: true}
+	ObserveQualityChunk(&state, []byte(sse(
+		`data: {"type":"response.output_item.added","item":{"type":"function_call","name":"shell"}}`,
+		`data: {"type":"response.completed","response":{"usage":{"output_tokens":20,"output_tokens_details":{"reasoning_tokens":0}}}}`,
+	)))
+	if verdict := ClassifyQualityHold(state.signals(), 8); verdict == QualityDeliver {
+		t.Fatal("zero-reasoning tool-call response must not use final-answer exemption")
+	}
+}
+
 func TestClassifyQualityHold(t *testing.T) {
 	t.Parallel()
 	tests := []struct {

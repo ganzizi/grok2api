@@ -1012,8 +1012,13 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 	// identity. Retrying the same pinned account would provide neither failover
 	// nor new evidence and can multiply a slow/failing probe.
 	holdCfg := s.qualityRetryConfig()
-	qualityHoldEnabled := shouldHoldQualityStream(input, ownership, route, operation, holdCfg)
-	qualityCrossAccountReplay := canReplayQualityHoldAcrossAccounts(input, ownership)
+	qualityFacts := qualityRequestFacts{}
+	if qualityHoldRequestEligible(input, route, operation, holdCfg) {
+		qualityFacts = inspectQualityRequest(input.Body, operation)
+	}
+	qualityHoldEnabled := shouldHoldQualityStreamWithFacts(input, ownership, route, operation, holdCfg, qualityFacts)
+	zeroReasoningFinal := qualityHoldEnabled && qualityFacts.toolResultFinal
+	qualityCrossAccountReplay := canReplayQualityHoldAcrossAccountsWithFacts(input, ownership, qualityFacts)
 	attemptPolicy := newRequestRoutingAttemptPolicy(int(s.maxAttempts.Load()), input.ForcedAccountID != 0 || (ownership != nil && !qualityHoldEnabled))
 	idempotencyID, _ := security.NewOpaqueToken(18)
 	pricingModel := s.providers.PricingModel(route.Provider, route.UpstreamModel)
@@ -1607,7 +1612,7 @@ attemptLoop:
 		if response.StatusCode >= 200 && response.StatusCode < 300 {
 			s.selector.markSuccess(ctx, credential, lease.QuotaProbe)
 			if qualityHoldEnabled {
-				replay, verdict, peekUsage, _, peekErr := peekQualityStream(ctx, response.Body, qualityProtocolForOperation(operation), holdCfg)
+				replay, verdict, peekUsage, _, peekErr := peekQualityStreamWithFlag(ctx, response.Body, qualityProtocolForOperation(operation), holdCfg, zeroReasoningFinal)
 				if peekErr != nil {
 					if replay != nil {
 						_ = replay.Close()
