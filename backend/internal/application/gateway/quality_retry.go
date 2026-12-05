@@ -97,6 +97,7 @@ type QualityStreamSignals struct {
 	HasToolCall        bool
 	ZeroReasoningFinal bool
 	Completed          bool
+	ToolLoop           bool
 }
 
 // QualityVerdict is the hold decision for one upstream stream.
@@ -295,7 +296,7 @@ func qualityZeroReasoningFinalCandidate(sig QualityStreamSignals) bool {
 }
 
 func qualityZeroReasoningToolCallCandidate(sig QualityStreamSignals) bool {
-	return sig.HasToolCall && qualityZeroReasoningBare(sig)
+	return sig.ToolLoop && sig.HasToolCall && qualityZeroReasoningBare(sig)
 }
 
 // ClassifyQualityHold decides whether a held stream may be forwarded.
@@ -311,13 +312,13 @@ func ClassifyQualityHold(sig QualityStreamSignals, minOutput int64) QualityVerdi
 			return QualityWait
 		}
 	}
+	if qualityIsBurstDump(sig, minOutput) || qualityIsCipherDrool(sig, minOutput) || qualityIsFakeEncryptedDump(sig, minOutput) || qualityIsFastReasoningRatioDump(sig) {
+		return QualityWithhold
+	}
 	// A completed tool call is actionable agent output even when the provider
 	// reports no reasoning for the turn
 	if sig.Completed && qualityZeroReasoningToolCallCandidate(sig) {
 		return QualityDeliver
-	}
-	if qualityIsBurstDump(sig, minOutput) || qualityIsCipherDrool(sig, minOutput) || qualityIsFakeEncryptedDump(sig, minOutput) || qualityIsFastReasoningRatioDump(sig) {
-		return QualityWithhold
 	}
 	if sig.HasThinking {
 		if sig.PlaintextThinking {
@@ -360,6 +361,11 @@ func ClassifyQualityHold(sig QualityStreamSignals, minOutput int64) QualityVerdi
 		return QualityDeliver
 	}
 	if enough {
+		// An agent turn can stream visible text before the tool call that ends
+		// the turn. Wait for the terminal event before judging it
+		if sig.ToolLoop {
+			return QualityWait
+		}
 		return QualityWithhold
 	}
 	if sig.HoldExpired {
@@ -472,6 +478,7 @@ func CommitQualityHold(verdict QualityVerdict, qualityAttempt, maxAttempts int, 
 type qualityRequestFacts struct {
 	reasoningDisabled         bool
 	toolResultFinal           bool
+	toolLoop                  bool
 	replayUnsafeHostedTooling bool
 }
 
@@ -480,9 +487,11 @@ func inspectQualityRequest(body []byte, operation audit.Operation) qualityReques
 	if json.Unmarshal(body, &payload) != nil || payload == nil {
 		return qualityRequestFacts{}
 	}
+	toolResultFinal, toolLoop := qualityToolOutputFacts(payload, operation)
 	return qualityRequestFacts{
 		reasoningDisabled:         qualityRequestDisablesReasoningPayload(payload),
-		toolResultFinal:           qualityToolResultFinalPayload(payload, operation),
+		toolResultFinal:           toolResultFinal,
+		toolLoop:                  toolLoop,
 		replayUnsafeHostedTooling: qualityRequestHasReplayUnsafeHostedToolsPayload(payload),
 	}
 }
@@ -652,19 +661,39 @@ func qualityToolResultFinal(body []byte, operation audit.Operation) bool {
 }
 
 func qualityToolResultFinalPayload(payload map[string]any, operation audit.Operation) bool {
-	if operation != audit.OperationResponses {
-		return false
-	}
-	items, ok := payload["input"].([]any)
-	if !ok || len(items) == 0 {
-		return false
-	}
-	last, ok := items[len(items)-1].(map[string]any)
+	last, _ := qualityToolOutputFacts(payload, operation)
+	return last
+}
+
+func qualityIsToolOutputItem(value any) bool {
+	item, ok := value.(map[string]any)
 	if !ok {
 		return false
 	}
-	itemType := jsonNodeString(last["type"])
-	return itemType == "function_call_output" || itemType == "custom_tool_call_output"
+	switch jsonNodeString(item["type"]) {
+	case "function_call_output", "custom_tool_call_output":
+		return true
+	}
+	return false
+}
+
+// qualityToolOutputFacts reports whether the last input item is a tool result
+// and whether the input contains any tool result
+func qualityToolOutputFacts(payload map[string]any, operation audit.Operation) (last bool, anyItem bool) {
+	if operation != audit.OperationResponses {
+		return false, false
+	}
+	items, ok := payload["input"].([]any)
+	if !ok || len(items) == 0 {
+		return false, false
+	}
+	for _, rawItem := range items {
+		if qualityIsToolOutputItem(rawItem) {
+			anyItem = true
+			break
+		}
+	}
+	return qualityIsToolOutputItem(items[len(items)-1]), anyItem
 }
 
 func (s *Service) applyMissingThinkingPenalty(ctx context.Context, requestID string, credential accountdomain.Credential, cooldown time.Duration, autoDisable bool) {

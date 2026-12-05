@@ -42,6 +42,7 @@ type qualityScanState struct {
 	completed                       bool
 	hasToolCall                     bool
 	zeroReasoningFinal              bool
+	toolLoop                        bool
 	holdExpired                     bool
 	firstVisibleAt                  time.Time
 }
@@ -179,6 +180,7 @@ func (s *qualityScanState) signals() QualityStreamSignals {
 		HasToolCall:        s.hasToolCall,
 		ZeroReasoningFinal: s.zeroReasoningFinal,
 		Completed:          s.completed,
+		ToolLoop:           s.toolLoop,
 	}
 }
 
@@ -507,11 +509,16 @@ func noteVisibleContent(state *qualityScanState, text string) {
 	state.visibleRunes += utf8.RuneCountInString(text)
 }
 
-func peekQualityStream(ctx context.Context, body io.ReadCloser, protocol string, cfg QualityRetryRuntime) (io.ReadCloser, QualityVerdict, Usage, string, error) {
-	return peekQualityStreamWithFlag(ctx, body, protocol, cfg, false)
+type qualityPeekFlags struct {
+	ZeroReasoningFinal bool
+	ToolLoop           bool
 }
 
-func peekQualityStreamWithFlag(ctx context.Context, body io.ReadCloser, protocol string, cfg QualityRetryRuntime, zeroReasoningFinal bool) (io.ReadCloser, QualityVerdict, Usage, string, error) {
+func peekQualityStream(ctx context.Context, body io.ReadCloser, protocol string, cfg QualityRetryRuntime) (io.ReadCloser, QualityVerdict, Usage, string, error) {
+	return peekQualityStreamWithFlag(ctx, body, protocol, cfg, qualityPeekFlags{})
+}
+
+func peekQualityStreamWithFlag(ctx context.Context, body io.ReadCloser, protocol string, cfg QualityRetryRuntime, flags qualityPeekFlags) (io.ReadCloser, QualityVerdict, Usage, string, error) {
 	cfg = normalizeQualityRetry(cfg)
 	if body == nil {
 		return io.NopCloser(bytes.NewReader(nil)), QualityWait, Usage{}, "", errQualityEmptyStream
@@ -521,7 +528,8 @@ func peekQualityStreamWithFlag(ctx context.Context, body io.ReadCloser, protocol
 		protocol:                        protocol,
 		minEncryptedBytes:               cfg.MinEncryptedBytes,
 		encryptedBytesPerReasoningToken: cfg.EncryptedBytesPerReasoningToken,
-		zeroReasoningFinal:              zeroReasoningFinal,
+		zeroReasoningFinal:              flags.ZeroReasoningFinal,
+		toolLoop:                        flags.ToolLoop,
 	}
 	var held bytes.Buffer
 	holdTimer := time.NewTimer(cfg.HoldTimeout)

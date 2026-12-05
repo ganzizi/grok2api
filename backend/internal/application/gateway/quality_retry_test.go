@@ -52,17 +52,18 @@ func TestCurrentLongResponsesZeroReasoningToolCallVerdicts(t *testing.T) {
 	tests := []struct {
 		name               string
 		zeroReasoningFinal bool
+		toolLoop           bool
 		finalEvent         string
 		want               QualityVerdict
 	}{
-		{name: "completed tool call delivers with tool result tail", zeroReasoningFinal: true, finalEvent: "response.completed", want: QualityDeliver},
-		{name: "completed tool call delivers with developer tail", finalEvent: "response.completed", want: QualityDeliver},
-		{name: "incomplete tool call withholds", zeroReasoningFinal: true, finalEvent: "response.incomplete", want: QualityWithhold},
+		{name: "completed tool call delivers with tool result tail", zeroReasoningFinal: true, toolLoop: true, finalEvent: "response.completed", want: QualityDeliver},
+		{name: "completed tool call delivers with developer tail", toolLoop: true, finalEvent: "response.completed", want: QualityDeliver},
+		{name: "incomplete tool call withholds", zeroReasoningFinal: true, toolLoop: true, finalEvent: "response.incomplete", want: QualityWithhold},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			state := qualityScanState{protocol: qualityProtocolResponses, zeroReasoningFinal: test.zeroReasoningFinal}
+			state := qualityScanState{protocol: qualityProtocolResponses, zeroReasoningFinal: test.zeroReasoningFinal, toolLoop: test.toolLoop}
 			ObserveQualityChunk(&state, []byte(sse(
 				`data: {"type":"response.output_item.added","item":{"type":"function_call","name":"shell"}}`,
 				`data: {"type":"`+test.finalEvent+`","response":{"usage":{"output_tokens":20,"output_tokens_details":{"reasoning_tokens":0}}}}`,
@@ -101,6 +102,11 @@ func TestClassifyQualityHold(t *testing.T) {
 		{name: "short no think delivers", sig: QualityStreamSignals{VisibleTokens: 10, Terminal: true}, want: QualityDeliver},
 		{name: "empty terminal waits for transport handling", sig: QualityStreamSignals{Terminal: true}, want: QualityWait},
 		{name: "midstream enough content withhold", sig: QualityStreamSignals{VisibleTokens: 64}, want: QualityWithhold},
+		{name: "tool loop midstream enough waits", sig: QualityStreamSignals{ToolLoop: true, VisibleTokens: 64}, want: QualityWait},
+		{name: "tool loop hold expiry with enough waits", sig: QualityStreamSignals{ToolLoop: true, VisibleTokens: 64, HoldExpired: true}, want: QualityWait},
+		{name: "tool loop terminal text without call withholds", sig: QualityStreamSignals{ToolLoop: true, VisibleTokens: 64, Terminal: true}, want: QualityWithhold},
+		{name: "tool loop completed tool call delivers", sig: QualityStreamSignals{ToolLoop: true, HasToolCall: true, VisibleTokens: 64, Terminal: true, Completed: true}, want: QualityDeliver},
+		{name: "tool loop completed tool call with fake encrypted dump withholds", sig: QualityStreamSignals{ToolLoop: true, HasToolCall: true, VisibleTokens: 64, EncryptedBytes: 300, FirstVisible: true, VisibleFlushMS: 100, Terminal: true, Completed: true}, want: QualityWithhold},
 		{name: "stub midstream waits even with enough visible", sig: QualityStreamSignals{ReasoningStarted: true, VisibleTokens: 64}, want: QualityWait},
 		{name: "stub hold expiry with enough visible withholds", sig: QualityStreamSignals{ReasoningStarted: true, VisibleTokens: 64, HoldExpired: true}, want: QualityWithhold},
 		{name: "stub-only hold expiry keeps waiting", sig: QualityStreamSignals{ReasoningStarted: true, HoldExpired: true}, want: QualityWait},
@@ -992,20 +998,48 @@ func TestPeekQualityStreamWithholdsNoThinkEnough(t *testing.T) {
 	}
 }
 
-func TestPeekQualityStreamZeroReasoningToolCallDelivers(t *testing.T) {
+func TestPeekQualityStreamToolLoopVerdicts(t *testing.T) {
 	t.Parallel()
-	body := io.NopCloser(strings.NewReader(sse(
-		`data: {"type":"response.output_item.added","item":{"type":"function_call","name":"exec_command"}}`,
-		`data: {"type":"response.function_call_arguments.delta","delta":"{\"cmd\":\"ls\"}"}`,
-		`data: {"type":"response.completed","response":{"usage":{"input_tokens":65536,"output_tokens":12,"output_tokens_details":{"reasoning_tokens":0}}}}`,
-	)))
-	replay, verdict, usage, _, err := peekQualityStreamWithFlag(context.Background(), body, qualityProtocolResponses, QualityRetryRuntime{MinOutputTokens: 8, HoldTimeout: time.Second}, false)
-	if err != nil {
-		t.Fatal(err)
+	tests := []struct {
+		name   string
+		frames []string
+		flags  qualityPeekFlags
+		want   QualityVerdict
+	}{
+		{
+			name: "completed tool call delivers",
+			frames: []string{
+				`data: {"type":"response.output_item.added","item":{"type":"function_call","name":"exec_command"}}`,
+				`data: {"type":"response.function_call_arguments.delta","delta":"{\"cmd\":\"ls\"}"}`,
+				`data: {"type":"response.completed","response":{"usage":{"input_tokens":65536,"output_tokens":12,"output_tokens_details":{"reasoning_tokens":0}}}}`,
+			},
+			flags: qualityPeekFlags{ToolLoop: true},
+			want:  QualityDeliver,
+		},
+		{
+			name: "late tool call after visible text delivers",
+			frames: []string{
+				`data: {"type":"response.output_text.delta","delta":"` + strings.Repeat("answer ", 20) + `"}`,
+				`data: {"type":"response.output_item.added","item":{"type":"function_call","name":"exec_command"}}`,
+				`data: {"type":"response.completed","response":{"usage":{"output_tokens":30,"output_tokens_details":{"reasoning_tokens":0}}}}`,
+			},
+			flags: qualityPeekFlags{ToolLoop: true},
+			want:  QualityDeliver,
+		},
 	}
-	defer replay.Close()
-	if verdict != QualityDeliver {
-		t.Fatalf("verdict=%s usage=%#v", verdict, usage)
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			body := io.NopCloser(strings.NewReader(sse(test.frames...)))
+			replay, verdict, usage, _, err := peekQualityStreamWithFlag(context.Background(), body, qualityProtocolResponses, QualityRetryRuntime{MinOutputTokens: 8, HoldTimeout: time.Second}, test.flags)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer replay.Close()
+			if verdict != test.want {
+				t.Fatalf("verdict=%s usage=%#v", verdict, usage)
+			}
+		})
 	}
 }
 
