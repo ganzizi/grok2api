@@ -1674,6 +1674,20 @@ attemptLoop:
 					}
 				}
 				if verdict == QualityWithhold {
+					s.logger.Info("quality_hold_signals",
+						"request_id", input.RequestID,
+						"account_id", credential.ID,
+						"visible_tokens", attemptSignals.VisibleTokens,
+						"output_tokens", attemptSignals.OutputTokens,
+						"reasoning_tokens", attemptSignals.ReasoningTokens,
+						"encrypted_bytes", attemptSignals.EncryptedBytes,
+						"has_tool_call", attemptSignals.HasToolCall,
+						"completed", attemptSignals.Completed,
+						"terminal", attemptSignals.Terminal,
+						"hold_expired", attemptSignals.HoldExpired,
+						"usage_reported", attemptSignals.UsageReported,
+						"tool_loop", agentToolLoop,
+					)
 					cooldown := holdCfg.AccountCooldown
 					autoDisable := holdCfg.AutoDisable
 					// Usage not reported yet (logged as output_tokens=0) is the
