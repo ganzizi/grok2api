@@ -302,7 +302,22 @@ func observeQualityChat(state *qualityScanState, payload []byte) {
 		}
 		if choice.FinishReason != "" {
 			state.terminal = true
+			// Chat has no response.completed event. Summary turns still need a
+			// completed signal so the long-summary wait can release; a length
+			// stop stays terminal-only because the answer is truncated.
+			if state.summaryRequest && qualityChatFinishCompleted(choice.FinishReason) {
+				state.completed = true
+			}
 		}
+	}
+}
+
+func qualityChatFinishCompleted(reason string) bool {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "stop", "tool_calls", "function_call":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -465,6 +480,11 @@ func observeQualityAnthropic(state *qualityScanState, payload []byte) {
 	switch event.Type {
 	case "message_stop":
 		state.terminal = true
+		// Anthropic ends a normal stream with message_stop and has no separate
+		// completed event; error streams end without it.
+		if state.summaryRequest {
+			state.completed = true
+		}
 	case "content_block_start":
 		switch event.ContentBlock.Type {
 		case "thinking":

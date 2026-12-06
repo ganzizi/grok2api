@@ -667,6 +667,36 @@ func TestObserveQualityChunkNoThinkEnoughChat(t *testing.T) {
 	}
 }
 
+func TestObserveQualityChunkSummaryCompletesChatAndAnthropic(t *testing.T) {
+	t.Parallel()
+	chat := qualityScanState{protocol: qualityProtocolChat, summaryRequest: true}
+	ObserveQualityChunk(&chat, []byte(sse(
+		`data: {"choices":[{"delta":{"content":"summary"},"finish_reason":"stop"}]}`,
+	)))
+	if sig := chat.signals(); !sig.Completed || !sig.Terminal {
+		t.Fatalf("chat summary signals = %#v", sig)
+	}
+	plain := qualityScanState{protocol: qualityProtocolChat}
+	ObserveQualityChunk(&plain, []byte(sse(
+		`data: {"choices":[{"delta":{"content":"answer"},"finish_reason":"stop"}]}`,
+	)))
+	if plain.signals().Completed {
+		t.Fatal("ordinary chat stop must not mark completed")
+	}
+	truncated := qualityScanState{protocol: qualityProtocolChat, summaryRequest: true}
+	ObserveQualityChunk(&truncated, []byte(sse(
+		`data: {"choices":[{"delta":{"content":"summary"},"finish_reason":"length"}]}`,
+	)))
+	if truncated.signals().Completed {
+		t.Fatal("truncated summary must not mark completed")
+	}
+	anthropic := qualityScanState{protocol: qualityProtocolAnthropic, summaryRequest: true}
+	ObserveQualityChunk(&anthropic, []byte(sse(`data: {"type":"message_stop"}`)))
+	if sig := anthropic.signals(); !sig.Completed || !sig.Terminal {
+		t.Fatalf("anthropic summary signals = %#v", sig)
+	}
+}
+
 func TestObserveQualityChunkShortNoThink(t *testing.T) {
 	t.Parallel()
 	state := qualityScanState{protocol: qualityProtocolChat}
