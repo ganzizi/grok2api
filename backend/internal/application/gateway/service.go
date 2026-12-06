@@ -1124,6 +1124,12 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 					record.FirstTokenMS = firstToken.milliseconds()
 				}
 				record.DurationMS = time.Since(startedAt).Milliseconds()
+				if record.Operation == audit.OperationChat && record.FirstTokenMS != nil && audit.UnreliableGenerationWindow(*record.FirstTokenMS, record.DurationMS) {
+					// Chat's first visible token can be prompt-processing latency, and
+					// a sub-second tail is not a generation window. Responses keeps its
+					// tail so buffered dumps stay visible to the guard
+					record.FirstTokenMS = nil
+				}
 				record.ErrorCode = errorCode
 				if !successful && response.StatusCode >= http.StatusOK && response.StatusCode < http.StatusMultipleChoices {
 					failureAttempts.ensureStreamFailureAttempt(credential, upstreamStartedAt, response, errorCode)
@@ -1673,11 +1679,6 @@ attemptLoop:
 					if attemptSignals.HasToolCall && attemptSignals.ReasoningTokens == 0 {
 						// A zero-reasoning tool call has no meaningful generation
 						// window; leave audit tokens per second unset
-						firstToken.disable()
-					} else if qualityFacts.chatProtocol && attemptSignals.FirstVisibleLatencyMS >= chatLateVisibleLatencyMS {
-						// Chat's first visible delta can arrive only after long
-						// prompt processing; the tail window is not a generation
-						// window, so leave audit tokens per second unset
 						firstToken.disable()
 					} else if !attemptFirstDelta.IsZero() {
 						// A held prefix is flushed only when the gate decides. Record

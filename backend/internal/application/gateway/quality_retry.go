@@ -44,9 +44,6 @@ const (
 	// An empty stream that idles while held is treated as an account-quality
 	// failure: the request can still rotate before any bytes reach the client.
 	qualityIdleAccountCooldown = 15 * time.Minute
-	// A Chat first visible delta later than this is prompt processing, not a
-	// generation window; leave audit TPS unset instead of recording a burst.
-	chatLateVisibleLatencyMS = int64(5000)
 )
 
 var (
@@ -95,10 +92,7 @@ type QualityStreamSignals struct {
 	UsageReported    bool
 	FirstVisible     bool
 	VisibleFlushMS   int64
-	// FirstVisibleLatencyMS is the time from stream start to the first visible
-	// delta. A late first token makes a TPS from the tail window unreliable.
-	FirstVisibleLatencyMS int64
-	Terminal              bool
+	Terminal         bool
 	HoldExpired           bool
 	HasToolCall           bool
 	ZeroReasoningFinal    bool

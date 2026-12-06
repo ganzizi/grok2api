@@ -169,10 +169,6 @@ func TestClassifyQualityHold(t *testing.T) {
 		{name: "chat protocol waits before first output", sig: QualityStreamSignals{ChatProtocol: true}, want: QualityWait},
 		{name: "chat protocol zero thinking delivers after output", sig: QualityStreamSignals{ChatProtocol: true, VisibleTokens: 8}, want: QualityDeliver},
 		{name: "chat protocol thinking-only delivers", sig: QualityStreamSignals{ChatProtocol: true, HasThinking: true}, want: QualityDeliver},
-		{name: "chat late first token delivers", sig: QualityStreamSignals{ChatProtocol: true, VisibleTokens: 100, FirstVisible: true, FirstVisibleLatencyMS: 7000}, want: QualityDeliver},
-		{name: "chat late first token burst delivers with tps unset", sig: QualityStreamSignals{ChatProtocol: true, VisibleTokens: 100, FirstVisible: true, FirstVisibleLatencyMS: 7000, VisibleFlushMS: 20, Terminal: true}, want: QualityDeliver},
-		{name: "chat late first token gradual delivers", sig: QualityStreamSignals{ChatProtocol: true, VisibleTokens: 100, FirstVisible: true, FirstVisibleLatencyMS: 7000, VisibleFlushMS: 2000, Terminal: true}, want: QualityDeliver},
-		{name: "chat early first token burst delivers", sig: QualityStreamSignals{ChatProtocol: true, VisibleTokens: 100, FirstVisible: true, FirstVisibleLatencyMS: 1000, VisibleFlushMS: 20, Terminal: true}, want: QualityDeliver},
 		{name: "chat protocol still withholds cipher drool", sig: QualityStreamSignals{ChatProtocol: true, VisibleTokens: 1024, EncryptedBytes: 512, Terminal: true, Completed: true}, want: QualityWithhold},
 		{name: "client summary still withholds cipher drool", sig: QualityStreamSignals{SummaryRequest: true, VisibleTokens: 1024, EncryptedBytes: 512, Terminal: true, Completed: true}, want: QualityWithhold},
 		{name: "tool loop completed tool call with fake encrypted dump withholds", sig: QualityStreamSignals{ToolLoop: true, HasToolCall: true, VisibleTokens: 64, EncryptedBytes: 300, FirstVisible: true, VisibleFlushMS: 100, Terminal: true, Completed: true}, want: QualityWithhold},
@@ -723,15 +719,6 @@ func TestObserveQualityChunkSummaryCompletesChatAndAnthropic(t *testing.T) {
 	ObserveQualityChunk(&anthropic, []byte(sse(`data: {"type":"message_stop"}`)))
 	if sig := anthropic.signals(); !sig.Completed || !sig.Terminal {
 		t.Fatalf("anthropic summary signals = %#v", sig)
-	}
-}
-
-func TestQualityScanStateFirstVisibleLatency(t *testing.T) {
-	t.Parallel()
-	state := qualityScanState{protocol: qualityProtocolChat, startedAt: time.Now().Add(-6 * time.Second)}
-	ObserveQualityChunk(&state, []byte(sse(`data: {"choices":[{"delta":{"content":"hello"}}]}`)))
-	if sig := state.signals(); sig.FirstVisibleLatencyMS < 5000 {
-		t.Fatalf("first visible latency = %d, want >= 5000", sig.FirstVisibleLatencyMS)
 	}
 }
 

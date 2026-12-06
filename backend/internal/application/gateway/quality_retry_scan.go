@@ -48,7 +48,6 @@ type qualityScanState struct {
 	onFirstDelta                    func(time.Time)
 	onVerdict                       func(QualityStreamSignals)
 	holdExpired                     bool
-	startedAt                       time.Time
 	firstVisibleAt                  time.Time
 }
 
@@ -163,12 +162,9 @@ func (s *qualityScanState) signals() QualityStreamSignals {
 	floor := encryptedThinkingFloor(s.minEncryptedBytes, s.encryptedBytesPerReasoningToken, reasoningTokens)
 	hasThinking := s.hasThinking || int64(s.encryptedBytes) >= floor
 	firstVisible := !s.firstVisibleAt.IsZero()
-	var flushMS, firstVisibleLatencyMS int64
+	var flushMS int64
 	if firstVisible {
 		flushMS = time.Since(s.firstVisibleAt).Milliseconds()
-		if !s.startedAt.IsZero() {
-			firstVisibleLatencyMS = s.firstVisibleAt.Sub(s.startedAt).Milliseconds()
-		}
 	}
 	return QualityStreamSignals{
 		HasThinking:           hasThinking,
@@ -183,7 +179,6 @@ func (s *qualityScanState) signals() QualityStreamSignals {
 		UsageReported:         s.usage.Reported,
 		FirstVisible:          firstVisible,
 		VisibleFlushMS:        flushMS,
-		FirstVisibleLatencyMS: firstVisibleLatencyMS,
 		Terminal:              s.terminal,
 		HoldExpired:           s.holdExpired,
 		HasToolCall:           s.hasToolCall,
@@ -594,7 +589,6 @@ func peekQualityStreamWithFlag(ctx context.Context, body io.ReadCloser, protocol
 		toolLoop:                        flags.ToolLoop,
 		summaryRequest:                  flags.SummaryRequest,
 		chatProtocol:                    flags.ChatProtocol,
-		startedAt:                       time.Now(),
 		onFirstDelta:                    flags.ObserveFirstDelta,
 		onVerdict:                       flags.ObserveVerdict,
 	}
