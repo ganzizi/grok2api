@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -161,6 +162,11 @@ func TestClassifyQualityHold(t *testing.T) {
 		{name: "tool loop terminal text without call withholds", sig: QualityStreamSignals{ToolLoop: true, VisibleTokens: 64, Terminal: true}, want: QualityWithhold},
 		{name: "tool loop completed tool call delivers", sig: QualityStreamSignals{ToolLoop: true, HasToolCall: true, VisibleTokens: 64, Terminal: true, Completed: true}, want: QualityDeliver},
 		{name: "non agent completed tool call withholds", sig: QualityStreamSignals{HasToolCall: true, VisibleTokens: 64, Terminal: true, Completed: true}, want: QualityWithhold},
+		{name: "client summary completed text delivers", sig: QualityStreamSignals{SummaryRequest: true, VisibleTokens: 120, OutputTokens: 400, Terminal: true, Completed: true}, want: QualityDeliver},
+		{name: "client summary midstream waits", sig: QualityStreamSignals{SummaryRequest: true, VisibleTokens: 120}, want: QualityWait},
+		{name: "client summary hold expiry waits", sig: QualityStreamSignals{SummaryRequest: true, VisibleTokens: 120, HoldExpired: true}, want: QualityWait},
+		{name: "client summary incomplete terminal withholds", sig: QualityStreamSignals{SummaryRequest: true, VisibleTokens: 120, OutputTokens: 400, Terminal: true}, want: QualityWithhold},
+		{name: "client summary still withholds cipher drool", sig: QualityStreamSignals{SummaryRequest: true, VisibleTokens: 1024, EncryptedBytes: 512, Terminal: true, Completed: true}, want: QualityWithhold},
 		{name: "tool loop completed tool call with fake encrypted dump withholds", sig: QualityStreamSignals{ToolLoop: true, HasToolCall: true, VisibleTokens: 64, EncryptedBytes: 300, FirstVisible: true, VisibleFlushMS: 100, Terminal: true, Completed: true}, want: QualityWithhold},
 		{name: "stub midstream waits even with enough visible", sig: QualityStreamSignals{ReasoningStarted: true, VisibleTokens: 64}, want: QualityWait},
 		{name: "stub hold expiry with enough visible withholds", sig: QualityStreamSignals{ReasoningStarted: true, VisibleTokens: 64, HoldExpired: true}, want: QualityWithhold},
@@ -178,6 +184,40 @@ func TestClassifyQualityHold(t *testing.T) {
 				t.Fatalf("ClassifyQualityHold() = %s, want %s", got, test.want)
 			}
 		})
+	}
+}
+
+func TestInspectQualityRequestDetectsConversationSummary(t *testing.T) {
+	t.Parallel()
+	compaction := "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\nYour task is to create a detailed summary of the conversation so far, paying close attention to the user's explicit requests."
+	userMessage := func(text string) map[string]any {
+		return map[string]any{"role": "user", "content": []any{map[string]any{"type": "input_text", "text": text}}}
+	}
+	stale := []any{userMessage(compaction)}
+	for index := 0; index < 9; index++ {
+		stale = append(stale, userMessage("next turn"))
+	}
+	tests := []struct {
+		name  string
+		input []any
+		want  bool
+	}{
+		{name: "array content compaction prompt", input: []any{userMessage(compaction)}, want: true},
+		{name: "string content compaction prompt", input: []any{map[string]any{"role": "user", "content": compaction}}, want: true},
+		{name: "reworded text-only summary", input: []any{userMessage("Provide a summary of the conversation so far. Do not call any tools.")}, want: true},
+		{name: "ordinary user message", input: []any{userMessage("summarize main.go")}, want: false},
+		{name: "assistant role ignored", input: []any{map[string]any{"role": "assistant", "content": compaction}}, want: false},
+		{name: "stale compaction prompt outside tail", input: stale, want: false},
+	}
+	for _, test := range tests {
+		body, err := json.Marshal(map[string]any{"input": test.input})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := inspectQualityRequest(body, audit.OperationResponses).summaryRequest
+		if got != test.want {
+			t.Fatalf("%s: summaryRequest = %v, want %v", test.name, got, test.want)
+		}
 	}
 }
 

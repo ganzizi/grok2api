@@ -43,6 +43,7 @@ type qualityScanState struct {
 	hasToolCall                     bool
 	zeroReasoningFinal              bool
 	toolLoop                        bool
+	summaryRequest                  bool
 	onFirstDelta                    func(time.Time)
 	onVerdict                       func(QualityStreamSignals)
 	holdExpired                     bool
@@ -183,6 +184,7 @@ func (s *qualityScanState) signals() QualityStreamSignals {
 		ZeroReasoningFinal: s.zeroReasoningFinal,
 		Completed:          s.completed,
 		ToolLoop:           s.toolLoop,
+		SummaryRequest:     s.summaryRequest,
 	}
 }
 
@@ -538,6 +540,7 @@ func (state *qualityScanState) notifyVerdict() {
 type qualityPeekFlags struct {
 	ZeroReasoningFinal bool
 	ToolLoop           bool
+	SummaryRequest     bool
 	// ObserveFirstDelta reports when the first upstream generation delta is
 	// read, before the held prefix is forwarded
 	ObserveFirstDelta func(time.Time)
@@ -561,6 +564,7 @@ func peekQualityStreamWithFlag(ctx context.Context, body io.ReadCloser, protocol
 		encryptedBytesPerReasoningToken: cfg.EncryptedBytesPerReasoningToken,
 		zeroReasoningFinal:              flags.ZeroReasoningFinal,
 		toolLoop:                        flags.ToolLoop,
+		summaryRequest:                  flags.SummaryRequest,
 		onFirstDelta:                    flags.ObserveFirstDelta,
 		onVerdict:                       flags.ObserveVerdict,
 	}

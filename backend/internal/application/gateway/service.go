@@ -1624,6 +1624,7 @@ attemptLoop:
 				replay, verdict, peekUsage, _, peekErr := peekQualityStreamWithFlag(ctx, response.Body, qualityProtocolForOperation(operation), holdCfg, qualityPeekFlags{
 					ZeroReasoningFinal: zeroReasoningFinal,
 					ToolLoop:           agentToolLoop,
+					SummaryRequest:     qualityFacts.summaryRequest,
 					ObserveFirstDelta:  func(at time.Time) { attemptFirstDelta = at },
 					ObserveVerdict:     func(sig QualityStreamSignals) { attemptSignals = sig },
 				})
@@ -1693,6 +1694,7 @@ attemptLoop:
 						"hold_expired", attemptSignals.HoldExpired,
 						"usage_reported", attemptSignals.UsageReported,
 						"tool_loop", agentToolLoop,
+						"summary_request", attemptSignals.SummaryRequest,
 					)
 					cooldown := holdCfg.AccountCooldown
 					autoDisable := holdCfg.AutoDisable

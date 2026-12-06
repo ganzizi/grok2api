@@ -98,6 +98,9 @@ type QualityStreamSignals struct {
 	ZeroReasoningFinal bool
 	Completed          bool
 	ToolLoop           bool
+	// SummaryRequest marks an explicit client conversation-summary turn. xAI may
+	// answer it without thinking; that is a mechanical text task, not degradation.
+	SummaryRequest bool
 }
 
 // QualityVerdict is the hold decision for one upstream stream.
@@ -315,6 +318,20 @@ func ClassifyQualityHold(sig QualityStreamSignals, minOutput int64) QualityVerdi
 	if qualityIsBurstDump(sig, minOutput) || qualityIsCipherDrool(sig, minOutput) || qualityIsFakeEncryptedDump(sig, minOutput) || qualityIsFastReasoningRatioDump(sig) {
 		return QualityWithhold
 	}
+	// A client-requested conversation summary is a mechanical text task and may
+	// legitimately complete without thinking. Only exempt it after the dump
+	// checks above, so degraded bursts and fake cipher dumps stay withheld. A
+	// long summary may outlive the hold timeout, so wait for its terminal event.
+	if sig.SummaryRequest {
+		if sig.Completed {
+			return QualityDeliver
+		}
+		if !sig.Terminal {
+			return QualityWait
+		}
+		// A summary stream that ended without completion is judged by the
+		// regular incomplete-stream rules below.
+	}
 	// A completed tool call is actionable agent output even when the provider
 	// reports no reasoning for the turn
 	if sig.Completed && qualityZeroReasoningToolCallCandidate(sig) {
@@ -479,6 +496,7 @@ type qualityRequestFacts struct {
 	reasoningDisabled         bool
 	toolResultFinal           bool
 	toolLoop                  bool
+	summaryRequest            bool
 	replayUnsafeHostedTooling bool
 }
 
@@ -492,7 +510,61 @@ func inspectQualityRequest(body []byte, operation audit.Operation) qualityReques
 		reasoningDisabled:         qualityRequestDisablesReasoningPayload(payload),
 		toolResultFinal:           toolResultFinal,
 		toolLoop:                  toolLoop,
+		summaryRequest:            qualityRequestIsConversationSummary(payload),
 		replayUnsafeHostedTooling: qualityRequestHasReplayUnsafeHostedToolsPayload(payload),
+	}
+}
+
+// qualityRequestIsConversationSummary recognizes the client's own context
+// compaction prompt. It is a text-only summarization turn, so a zero-reasoning
+// answer is valid and must not be treated as provider degradation.
+func qualityRequestIsConversationSummary(payload map[string]any) bool {
+	input, ok := payload["input"].([]any)
+	if !ok || len(input) == 0 {
+		return false
+	}
+	start := len(input) - 8
+	if start < 0 {
+		start = 0
+	}
+	for index := len(input) - 1; index >= start; index-- {
+		item, ok := input[index].(map[string]any)
+		if !ok {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(jsonNodeString(item["role"])), "user") {
+			continue
+		}
+		text := strings.ToLower(qualityMessageText(item))
+		// Match the stable semantics (conversation summary + text-only/no tools)
+		// rather than one client version's exact wording.
+		if strings.Contains(text, "summary of the conversation") &&
+			(strings.Contains(text, "respond with text only") || strings.Contains(text, "do not call any tools")) {
+			return true
+		}
+	}
+	return false
+}
+
+func qualityMessageText(item map[string]any) string {
+	switch content := item["content"].(type) {
+	case string:
+		return content
+	case []any:
+		var builder strings.Builder
+		for _, part := range content {
+			entry, ok := part.(map[string]any)
+			if !ok {
+				continue
+			}
+			if text, ok := entry["text"].(string); ok {
+				builder.WriteString(text)
+				builder.WriteByte('\n')
+			}
+		}
+		return builder.String()
+	default:
+		return ""
 	}
 }
 
