@@ -48,6 +48,7 @@ type qualityScanState struct {
 	onFirstDelta                    func(time.Time)
 	onVerdict                       func(QualityStreamSignals)
 	holdExpired                     bool
+	startedAt                       time.Time
 	firstVisibleAt                  time.Time
 }
 
@@ -162,31 +163,35 @@ func (s *qualityScanState) signals() QualityStreamSignals {
 	floor := encryptedThinkingFloor(s.minEncryptedBytes, s.encryptedBytesPerReasoningToken, reasoningTokens)
 	hasThinking := s.hasThinking || int64(s.encryptedBytes) >= floor
 	firstVisible := !s.firstVisibleAt.IsZero()
-	var flushMS int64
+	var flushMS, firstVisibleLatencyMS int64
 	if firstVisible {
 		flushMS = time.Since(s.firstVisibleAt).Milliseconds()
+		if !s.startedAt.IsZero() {
+			firstVisibleLatencyMS = s.firstVisibleAt.Sub(s.startedAt).Milliseconds()
+		}
 	}
 	return QualityStreamSignals{
-		HasThinking:        hasThinking,
-		HasReasoningDelta:  s.hasThinking,
-		PlaintextThinking:  s.hasThinking,
-		ReasoningStarted:   s.reasoningStarted || hasThinking,
-		VisibleTokens:      visible,
-		ReasoningTokens:    reasoningTokens,
-		OutputTokens:       output,
-		EncryptedBytes:     s.encryptedBytes,
-		EncryptedFloor:     floor,
-		UsageReported:      s.usage.Reported,
-		FirstVisible:       firstVisible,
-		VisibleFlushMS:     flushMS,
-		Terminal:           s.terminal,
-		HoldExpired:        s.holdExpired,
-		HasToolCall:        s.hasToolCall,
-		ZeroReasoningFinal: s.zeroReasoningFinal,
-		Completed:          s.completed,
-		ToolLoop:           s.toolLoop,
-		SummaryRequest:     s.summaryRequest,
-		ChatProtocol:       s.chatProtocol,
+		HasThinking:           hasThinking,
+		HasReasoningDelta:     s.hasThinking,
+		PlaintextThinking:     s.hasThinking,
+		ReasoningStarted:      s.reasoningStarted || hasThinking,
+		VisibleTokens:         visible,
+		ReasoningTokens:       reasoningTokens,
+		OutputTokens:          output,
+		EncryptedBytes:        s.encryptedBytes,
+		EncryptedFloor:        floor,
+		UsageReported:         s.usage.Reported,
+		FirstVisible:          firstVisible,
+		VisibleFlushMS:        flushMS,
+		FirstVisibleLatencyMS: firstVisibleLatencyMS,
+		Terminal:              s.terminal,
+		HoldExpired:           s.holdExpired,
+		HasToolCall:           s.hasToolCall,
+		ZeroReasoningFinal:    s.zeroReasoningFinal,
+		Completed:             s.completed,
+		ToolLoop:              s.toolLoop,
+		SummaryRequest:        s.summaryRequest,
+		ChatProtocol:          s.chatProtocol,
 	}
 }
 
@@ -589,6 +594,7 @@ func peekQualityStreamWithFlag(ctx context.Context, body io.ReadCloser, protocol
 		toolLoop:                        flags.ToolLoop,
 		summaryRequest:                  flags.SummaryRequest,
 		chatProtocol:                    flags.ChatProtocol,
+		startedAt:                       time.Now(),
 		onFirstDelta:                    flags.ObserveFirstDelta,
 		onVerdict:                       flags.ObserveVerdict,
 	}
