@@ -166,6 +166,10 @@ func TestClassifyQualityHold(t *testing.T) {
 		{name: "client summary midstream waits", sig: QualityStreamSignals{SummaryRequest: true, VisibleTokens: 120}, want: QualityWait},
 		{name: "client summary hold expiry waits", sig: QualityStreamSignals{SummaryRequest: true, VisibleTokens: 120, HoldExpired: true}, want: QualityWait},
 		{name: "client summary incomplete terminal withholds", sig: QualityStreamSignals{SummaryRequest: true, VisibleTokens: 120, OutputTokens: 400, Terminal: true}, want: QualityWithhold},
+		{name: "chat protocol waits before first output", sig: QualityStreamSignals{ChatProtocol: true}, want: QualityWait},
+		{name: "chat protocol zero thinking delivers after output", sig: QualityStreamSignals{ChatProtocol: true, VisibleTokens: 8}, want: QualityDeliver},
+		{name: "chat protocol thinking-only delivers", sig: QualityStreamSignals{ChatProtocol: true, HasThinking: true}, want: QualityDeliver},
+		{name: "chat protocol still withholds cipher drool", sig: QualityStreamSignals{ChatProtocol: true, VisibleTokens: 1024, EncryptedBytes: 512, Terminal: true, Completed: true}, want: QualityWithhold},
 		{name: "client summary still withholds cipher drool", sig: QualityStreamSignals{SummaryRequest: true, VisibleTokens: 1024, EncryptedBytes: 512, Terminal: true, Completed: true}, want: QualityWithhold},
 		{name: "tool loop completed tool call with fake encrypted dump withholds", sig: QualityStreamSignals{ToolLoop: true, HasToolCall: true, VisibleTokens: 64, EncryptedBytes: 300, FirstVisible: true, VisibleFlushMS: 100, Terminal: true, Completed: true}, want: QualityWithhold},
 		{name: "stub midstream waits even with enough visible", sig: QualityStreamSignals{ReasoningStarted: true, VisibleTokens: 64}, want: QualityWait},
@@ -227,6 +231,27 @@ func TestInspectQualityRequestDetectsConversationSummary(t *testing.T) {
 		if got != test.want {
 			t.Fatalf("%s: summaryRequest = %v, want %v", test.name, got, test.want)
 		}
+	}
+}
+
+func TestInspectQualityRequestMarksChatProtocol(t *testing.T) {
+	t.Parallel()
+	chatBody, err := json.Marshal(map[string]any{"messages": []any{map[string]any{"role": "user", "content": "hi"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !inspectQualityRequest(chatBody, audit.OperationChat).chatProtocol {
+		t.Fatal("chat operation was not marked as chat protocol")
+	}
+	if inspectQualityRequest(chatBody, audit.OperationMessages).chatProtocol {
+		t.Fatal("messages operation must not be marked as chat protocol")
+	}
+	responsesBody, err := json.Marshal(map[string]any{"input": "hi"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inspectQualityRequest(responsesBody, audit.OperationResponses).chatProtocol {
+		t.Fatal("responses operation must not be marked as chat protocol")
 	}
 }
 
@@ -2008,15 +2033,13 @@ func TestAttemptLoopQualityHold(t *testing.T) {
 	}
 
 	noThink := sse(
-		`data: {"choices":[{"delta":{"content":"`+strings.Repeat("abcd", 40)+`"}}]}`,
-		`data: {"usage":{"completion_tokens":40,"completion_tokens_details":{"reasoning_tokens":0}}}`,
-		"data: [DONE]",
+		`data: {"type":"response.output_text.delta","delta":"`+strings.Repeat("abcd", 40)+`"}`,
+		`data: {"type":"response.completed","response":{"id":"resp-no","usage":{"output_tokens":40,"output_tokens_details":{"reasoning_tokens":0}}}}`,
 	)
 	thinking := sse(
-		`data: {"choices":[{"delta":{"thinking_content":"plan the game"}}]}`,
-		`data: {"choices":[{"delta":{"content":"good game after retry"}}]}`,
-		`data: {"usage":{"completion_tokens":80,"completion_tokens_details":{"reasoning_tokens":40}}}`,
-		"data: [DONE]",
+		`data: {"type":"response.reasoning_summary_text.delta","delta":"plan the game"}`,
+		`data: {"type":"response.output_text.delta","delta":"good game after retry"}`,
+		`data: {"type":"response.completed","response":{"id":"resp-think","usage":{"output_tokens":80,"output_tokens_details":{"reasoning_tokens":40}}}}`,
 	)
 	adapter := &scriptedBuildAdapter{responses: map[uint64][]scriptedBuildResponse{
 		credentials[0].ID: {{status: http.StatusOK, body: ""}},
@@ -2030,9 +2053,9 @@ func TestAttemptLoopQualityHold(t *testing.T) {
 	service := NewService(modelRepo, auditRepo, accountService, clientkeyapp.NewService(nil, nil, nil, 60, 4, nil), registry, selector, responseRepo, 3)
 	service.UpdateQualityRetry(QualityRetryRuntime{Enabled: true, MaxAttempts: 3, MinOutputTokens: 32, OnExhausted: qualityRetryFailOpen, HoldTimeout: time.Second})
 
-	result, err := service.CreateChatCompletion(ctx, Input{
+	result, err := service.CreateResponse(ctx, Input{
 		RequestID: "req-quality-hold", ClientKey: clientKey, PublicModel: "grok-4.6", Streaming: true,
-		Body: []byte(`{"model":"grok-4.6","messages":[{"role":"user","content":"write a game"}],"stream":true}`),
+		Body: []byte(`{"model":"grok-4.6","input":[{"role":"user","content":"write a game"}],"stream":true}`),
 	})
 	if err != nil {
 		t.Fatalf("attempt loop should deliver after withhold retry, err=%v", err)
@@ -2043,7 +2066,7 @@ func TestAttemptLoopQualityHold(t *testing.T) {
 	body, _ := io.ReadAll(result.Body)
 	result.Finalize(Usage{Reported: true, OutputTokens: 80, ReasoningTokens: 40}, "chat-ok", "")
 	_ = result.Body.Close()
-	if !strings.Contains(string(body), "good game after retry") || !strings.Contains(string(body), "thinking_content") {
+	if !strings.Contains(string(body), "good game after retry") || !strings.Contains(string(body), "plan the game") {
 		t.Fatalf("client must receive the second attempt body, got %s", body)
 	}
 	if strings.Contains(string(body), strings.Repeat("abcd", 40)) {
@@ -2138,9 +2161,8 @@ func TestAttemptLoopQualityHoldFailOpenKeepsSingleAccountBody(t *testing.T) {
 
 	content := strings.Repeat("abcd", 40)
 	noThink := sse(
-		`data: {"choices":[{"delta":{"content":"`+content+`"}}]}`,
-		`data: {"usage":{"completion_tokens":40,"completion_tokens_details":{"reasoning_tokens":0}}}`,
-		"data: [DONE]",
+		`data: {"type":"response.output_text.delta","delta":"`+content+`"}`,
+		`data: {"type":"response.completed","response":{"id":"resp-no","usage":{"output_tokens":40,"output_tokens_details":{"reasoning_tokens":0}}}}`,
 	)
 	adapter := &scriptedBuildAdapter{responses: map[uint64][]scriptedBuildResponse{
 		credential.ID: {{status: http.StatusOK, body: noThink}},
@@ -2154,9 +2176,9 @@ func TestAttemptLoopQualityHoldFailOpenKeepsSingleAccountBody(t *testing.T) {
 		Enabled: true, MaxAttempts: 6, MinOutputTokens: 32, OnExhausted: qualityRetryFailOpen, HoldTimeout: time.Second,
 	})
 
-	result, err := service.CreateChatCompletion(ctx, Input{
+	result, err := service.CreateResponse(ctx, Input{
 		RequestID: "req-quality-single", ClientKey: clientKey, PublicModel: "grok-4.6", Streaming: true,
-		Body: []byte(`{"model":"grok-4.6","messages":[{"role":"user","content":"write a game"}],"stream":true}`),
+		Body: []byte(`{"model":"grok-4.6","input":[{"role":"user","content":"write a game"}],"stream":true}`),
 	})
 	if err != nil {
 		t.Fatalf("fail-open should deliver the only account body, err=%v", err)
@@ -2231,9 +2253,8 @@ func TestAttemptLoopQualityFailOpenFallbackAndTotalAttemptCap(t *testing.T) {
 	content := strings.Repeat("fallback", 24)
 	responses := make(map[uint64][]scriptedBuildResponse, len(credentials))
 	responses[credentials[0].ID] = []scriptedBuildResponse{{status: http.StatusOK, body: sse(
-		`data: {"choices":[{"delta":{"content":"`+content+`"}}]}`,
-		`data: {"usage":{"completion_tokens":48,"completion_tokens_details":{"reasoning_tokens":0}}}`,
-		"data: [DONE]",
+		`data: {"type":"response.output_text.delta","delta":"`+content+`"}`,
+		`data: {"type":"response.completed","response":{"id":"resp-fallback","usage":{"output_tokens":48,"output_tokens_details":{"reasoning_tokens":0}}}}`,
 	)}}
 	for _, credential := range credentials[1:] {
 		responses[credential.ID] = []scriptedBuildResponse{{status: http.StatusInternalServerError, body: `{"error":"temporary"}`}}
@@ -2248,9 +2269,9 @@ func TestAttemptLoopQualityFailOpenFallbackAndTotalAttemptCap(t *testing.T) {
 		Enabled: true, MaxAttempts: 6, MinOutputTokens: 32, OnExhausted: qualityRetryFailOpen, HoldTimeout: time.Second,
 	})
 
-	result, err := service.CreateChatCompletion(ctx, Input{
+	result, err := service.CreateResponse(ctx, Input{
 		RequestID: "req-quality-fallback", ClientKey: clientKey, PublicModel: "grok-4.6", Streaming: true,
-		Body: []byte(`{"model":"grok-4.6","messages":[{"role":"user","content":"write a game"}],"stream":true}`),
+		Body: []byte(`{"model":"grok-4.6","input":[{"role":"user","content":"write a game"}],"stream":true}`),
 	})
 	if err != nil {
 		t.Fatalf("fail-open should return the retained response after later failures: %v", err)

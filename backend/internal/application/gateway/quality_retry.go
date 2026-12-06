@@ -101,6 +101,10 @@ type QualityStreamSignals struct {
 	// SummaryRequest marks an explicit client conversation-summary turn. xAI may
 	// answer it without thinking; that is a mechanical text task, not degradation.
 	SummaryRequest bool
+	// ChatProtocol marks an OpenAI Chat Completions request. Ordinary chat
+	// often answers without thinking, so the zero-thinking agent rule must not
+	// withhold it; the dump checks above still apply.
+	ChatProtocol bool
 }
 
 // QualityVerdict is the hold decision for one upstream stream.
@@ -318,6 +322,15 @@ func ClassifyQualityHold(sig QualityStreamSignals, minOutput int64) QualityVerdi
 	if qualityIsBurstDump(sig, minOutput) || qualityIsCipherDrool(sig, minOutput) || qualityIsFakeEncryptedDump(sig, minOutput) || qualityIsFastReasoningRatioDump(sig) {
 		return QualityWithhold
 	}
+	// Plain chat has no agent semantics; normal chat answers often skip thinking
+	// and Chat Completions clients must not be withheld mid-stream for that.
+	// Wait for the first visible/output delta so the dump checks above can run.
+	if sig.ChatProtocol {
+		if sig.VisibleTokens > 0 || sig.OutputTokens > 0 || sig.HasThinking {
+			return QualityDeliver
+		}
+		return QualityWait
+	}
 	// A client-requested conversation summary is a mechanical text task and may
 	// legitimately complete without thinking. Only exempt it after the dump
 	// checks above, so degraded bursts and fake cipher dumps stay withheld. A
@@ -497,6 +510,7 @@ type qualityRequestFacts struct {
 	toolResultFinal           bool
 	toolLoop                  bool
 	summaryRequest            bool
+	chatProtocol              bool
 	replayUnsafeHostedTooling bool
 }
 
@@ -511,6 +525,7 @@ func inspectQualityRequest(body []byte, operation audit.Operation) qualityReques
 		toolResultFinal:           toolResultFinal,
 		toolLoop:                  toolLoop,
 		summaryRequest:            qualityRequestIsConversationSummary(payload),
+		chatProtocol:              operation == audit.OperationChat,
 		replayUnsafeHostedTooling: qualityRequestHasReplayUnsafeHostedToolsPayload(payload),
 	}
 }

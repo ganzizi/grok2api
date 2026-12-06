@@ -1625,6 +1625,7 @@ attemptLoop:
 					ZeroReasoningFinal: zeroReasoningFinal,
 					ToolLoop:           agentToolLoop,
 					SummaryRequest:     qualityFacts.summaryRequest,
+					ChatProtocol:       qualityFacts.chatProtocol,
 					ObserveFirstDelta:  func(at time.Time) { attemptFirstDelta = at },
 					ObserveVerdict:     func(sig QualityStreamSignals) { attemptSignals = sig },
 				})
@@ -1695,6 +1696,7 @@ attemptLoop:
 						"usage_reported", attemptSignals.UsageReported,
 						"tool_loop", agentToolLoop,
 						"summary_request", attemptSignals.SummaryRequest,
+						"chat_protocol", attemptSignals.ChatProtocol,
 					)
 					cooldown := holdCfg.AccountCooldown
 					autoDisable := holdCfg.AutoDisable
