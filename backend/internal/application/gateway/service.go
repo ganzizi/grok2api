@@ -1019,6 +1019,12 @@ func (s *Service) createResponseAt(ctx context.Context, input Input, path string
 	qualityHoldEnabled := shouldHoldQualityStreamWithFacts(input, ownership, route, operation, holdCfg, qualityFacts)
 	zeroReasoningFinal := qualityHoldEnabled && qualityFacts.toolResultFinal
 	agentToolLoop := qualityHoldEnabled && qualityFacts.toolLoop
+	if route.Provider == accountdomain.ProviderBuild && (operation == audit.OperationResponses || operation == audit.OperationCompaction) {
+		if stripped, removed := stripClientReasoningItems(input.Body); removed > 0 {
+			input.Body = stripped
+			s.logger.Info("client_reasoning_items_stripped", "request_id", input.RequestID, "model", input.PublicModel, "count", removed)
+		}
+	}
 	qualityCrossAccountReplay := canReplayQualityHoldAcrossAccountsWithFacts(input, ownership, qualityFacts)
 	attemptPolicy := newRequestRoutingAttemptPolicy(int(s.maxAttempts.Load()), input.ForcedAccountID != 0 || (ownership != nil && !qualityHoldEnabled))
 	idempotencyID, _ := security.NewOpaqueToken(18)

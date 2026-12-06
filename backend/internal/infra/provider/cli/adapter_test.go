@@ -416,7 +416,7 @@ func TestGrokTurnIndexRequiresStableSession(t *testing.T) {
 	}
 }
 
-func TestForwardResponseReplaysReasoningAcrossAccountsAndMessagesTurns(t *testing.T) {
+func TestForwardResponseScopesReasoningReplayToAccountAndMessagesTurns(t *testing.T) {
 	cipher, err := security.NewCipher(base64.StdEncoding.EncodeToString(make([]byte, 32)))
 	if err != nil {
 		t.Fatal(err)
@@ -462,6 +462,15 @@ func TestForwardResponseReplaysReasoningAcrossAccountsAndMessagesTurns(t *testin
 			}
 			if _, exists := payload.Input[1]["content"]; exists {
 				t.Fatalf("cross-account replay included content: %#v", payload.Input[1])
+			}
+		case 4:
+			if len(payload.Input) != 3 {
+				t.Fatalf("foreign account replay input = %#v", payload.Input)
+			}
+			for _, item := range payload.Input {
+				if item["type"] == "reasoning" {
+					t.Fatalf("replay leaked into another account: %#v", payload.Input)
+				}
 			}
 		}
 		body := `{"id":"resp_3","model":"grok-4.5","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"second"}]}]}`
@@ -517,7 +526,7 @@ func TestForwardResponseReplaysReasoningAcrossAccountsAndMessagesTurns(t *testin
 	otherCredential := credential
 	otherCredential.ID = 8
 	second, err := adapter.ForwardResponse(context.Background(), provider.ResponseResourceRequest{
-		Credential: otherCredential, Method: http.MethodPost, Path: "/responses", Model: "grok-4.5",
+		Credential: credential, Method: http.MethodPost, Path: "/responses", Model: "grok-4.5",
 		NormalizeBody: true, Operation: conversation.OperationMessages, PromptCacheKey: "messages-cache-key", ReasoningReplayKey: "messages-replay-key",
 		Body: []byte(`{"model":"public","max_tokens":128,"messages":[{"role":"user","content":"first"},{"role":"assistant","content":"first"},{"role":"user","content":"second"}]}`),
 	})
@@ -528,12 +537,25 @@ func TestForwardResponseReplaysReasoningAcrossAccountsAndMessagesTurns(t *testin
 	if _, err := io.ReadAll(second.Body); err != nil {
 		t.Fatal(err)
 	}
-	if requestCount != 3 {
+
+	foreign, err := adapter.ForwardResponse(context.Background(), provider.ResponseResourceRequest{
+		Credential: otherCredential, Method: http.MethodPost, Path: "/responses", Model: "grok-4.5",
+		NormalizeBody: true, Operation: conversation.OperationMessages, PromptCacheKey: "messages-cache-key", ReasoningReplayKey: "messages-replay-key",
+		Body: []byte(`{"model":"public","max_tokens":128,"messages":[{"role":"user","content":"first"},{"role":"assistant","content":"first"},{"role":"user","content":"second"}]}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer foreign.Body.Close()
+	if _, err := io.ReadAll(foreign.Body); err != nil {
+		t.Fatal(err)
+	}
+	if requestCount != 4 {
 		t.Fatalf("request count = %d", requestCount)
 	}
 }
 
-func TestReasoningReplayScopeSharesAccountSeparatesPlane(t *testing.T) {
+func TestReasoningReplayScopeSeparatesAccountAndPlane(t *testing.T) {
 	adapter := NewAdapter(Config{
 		BaseURL:         "https://build.example/v1",
 		FallbackBaseURL: "https://xai.example/v1",
@@ -548,13 +570,13 @@ func TestReasoningReplayScopeSharesAccountSeparatesPlane(t *testing.T) {
 	}
 	otherAccount := request
 	otherAccount.Credential.ID = 8
-	if got := adapter.scopedReasoningReplayKey(otherAccount, "https://build.example/v1"); got != buildKey {
-		t.Fatal("reasoning replay scope was not shared across accounts")
+	if got := adapter.scopedReasoningReplayKey(otherAccount, "https://build.example/v1"); got == buildKey {
+		t.Fatal("reasoning replay scope was shared across accounts")
 	}
 	zeroAccount := request
 	zeroAccount.Credential.ID = 0
-	if got := adapter.scopedReasoningReplayKey(zeroAccount, "https://build.example/v1"); got != buildKey {
-		t.Fatal("reasoning replay scope still depended on account identity")
+	if got := adapter.scopedReasoningReplayKey(zeroAccount, "https://build.example/v1"); got == buildKey {
+		t.Fatal("reasoning replay scope ignored account identity")
 	}
 	if got := adapter.scopedReasoningReplayKey(request, "https://xai.example/v1"); got == buildKey {
 		t.Fatal("reasoning replay scope was shared across Build and XAI")

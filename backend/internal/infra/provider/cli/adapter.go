@@ -338,10 +338,10 @@ func (a *Adapter) ForwardResponse(ctx context.Context, request provider.Response
 		return a.forwardGatewayCompaction(ctx, request, accessToken, body, warnings)
 	}
 	// Explicit mode wins; in auto mode only confirmed Super accounts with bot_flag_source/bfs in {1,2} default to XAI.
-	// Prompt-cache affinity and reasoning replay use separate identities. The
-	// native Responses replay remains account-scoped, while the Chat/Messages
-	// bridge is scoped to the client session, model, and physical plane only;
-	// encrypted reasoning is portable across accounts on that plane.
+	// Prompt-cache affinity and reasoning replay use separate identities. Native
+	// Responses replay is account-scoped because Build-issued encrypted reasoning
+	// is not portable: another account silently skips thinking instead of 400s.
+	// The Chat/Messages bridge stays scoped to session, model, and physical plane
 	replayBaseBody := body
 	body, replayKey := a.applyReasoningReplay(ctx, request, replayBaseBody, base)
 	call := a.doResponseRequest(ctx, request, accessToken, body, base)
@@ -568,7 +568,10 @@ func (a *Adapter) scopedReasoningReplayKey(request provider.ResponseResourceRequ
 	if fallback := a.fallbackBaseURL(); fallback != "" && strings.EqualFold(strings.TrimRight(base, "/"), fallback) {
 		plane = "xai"
 	}
-	digest := sha256.Sum256([]byte(fmt.Sprintf("grok2api:reasoning-replay:v3:%s:%s", seed, plane)))
+	// Foreign Build ciphertext is silently skipped by xAI instead of rejected,
+	// so one account's blobs must never reach another account. Losing continuity
+	// after rotation is safe; replaying a foreign blob suppresses thinking
+	digest := sha256.Sum256([]byte(fmt.Sprintf("grok2api:reasoning-replay:v4:%s:%d:%s", seed, request.Credential.ID, plane)))
 	return hex.EncodeToString(digest[:])
 }
 
