@@ -44,19 +44,10 @@ const (
 	// An empty stream that idles while held is treated as an account-quality
 	// failure: the request can still rotate before any bytes reach the client.
 	qualityIdleAccountCooldown = 15 * time.Minute
-	// Chat answers with a late first token and a fast flush are buffered dumps,
-	// not streaming chat. Five seconds separates prompt processing from the
-	// answer; 1000 tok/s matches the operator's high-TPS degradation rule.
+	// A Chat first visible delta later than this is prompt processing, not a
+	// generation window; leave audit TPS unset instead of recording a burst.
 	chatLateVisibleLatencyMS = int64(5000)
-	chatBurstMinTPS          = int64(1000)
 )
-
-func qualityChatVisibleBurst(sig QualityStreamSignals) bool {
-	if !sig.FirstVisible || sig.VisibleFlushMS <= 0 || sig.VisibleTokens <= 0 {
-		return false
-	}
-	return sig.VisibleTokens*1000/sig.VisibleFlushMS >= chatBurstMinTPS
-}
 
 var (
 	errQualityDegraded    = errors.New("上游响应缺少推理")
@@ -105,7 +96,7 @@ type QualityStreamSignals struct {
 	FirstVisible     bool
 	VisibleFlushMS   int64
 	// FirstVisibleLatencyMS is the time from stream start to the first visible
-	// delta. A late first token followed by a fast flush is a buffered dump.
+	// delta. A late first token makes a TPS from the tail window unreliable.
 	FirstVisibleLatencyMS int64
 	Terminal              bool
 	HoldExpired           bool
@@ -353,25 +344,11 @@ func ClassifyQualityHold(sig QualityStreamSignals, minOutput int64) QualityVerdi
 	}
 	// Plain chat has no agent semantics; normal chat answers often skip thinking
 	// and Chat Completions clients must not be withheld mid-stream for that.
-	// A late first token followed by a fast flush is a buffered dump, not chat:
-	// wait for its terminal event and withhold it above chatBurstMinTPS.
 	if sig.ChatProtocol {
-		if sig.HasThinking {
+		if sig.VisibleTokens > 0 || sig.OutputTokens > 0 || sig.HasThinking {
 			return QualityDeliver
 		}
-		if !sig.Terminal {
-			if sig.VisibleTokens <= 0 {
-				return QualityWait
-			}
-			if sig.FirstVisible && sig.FirstVisibleLatencyMS >= chatLateVisibleLatencyMS {
-				return QualityWait
-			}
-			return QualityDeliver
-		}
-		if sig.FirstVisible && sig.FirstVisibleLatencyMS >= chatLateVisibleLatencyMS && qualityChatVisibleBurst(sig) {
-			return QualityWithhold
-		}
-		return QualityDeliver
+		return QualityWait
 	}
 	// A completed tool call is actionable agent output even when the provider
 	// reports no reasoning for the turn

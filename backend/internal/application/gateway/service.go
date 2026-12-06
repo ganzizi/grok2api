@@ -1674,6 +1674,11 @@ attemptLoop:
 						// A zero-reasoning tool call has no meaningful generation
 						// window; leave audit tokens per second unset
 						firstToken.disable()
+					} else if qualityFacts.chatProtocol && attemptSignals.FirstVisibleLatencyMS >= chatLateVisibleLatencyMS {
+						// Chat's first visible delta can arrive only after long
+						// prompt processing; the tail window is not a generation
+						// window, so leave audit tokens per second unset
+						firstToken.disable()
 					} else if !attemptFirstDelta.IsZero() {
 						// A held prefix is flushed only when the gate decides. Record
 						// the upstream first-delta time so audit TPS still reflects
