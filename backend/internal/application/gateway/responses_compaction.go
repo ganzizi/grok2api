@@ -87,6 +87,9 @@ func lastItemLooksLikeCompactionPrompt(items []json.RawMessage) bool {
 	return looksLikeCompactionPrompt(extractContentText(item.Content))
 }
 
+// qualityCompactionPromptScanItems bounds the quality-guard trailing window.
+const qualityCompactionPromptScanItems = 8
+
 func looksLikeCompactionPrompt(text string) bool {
 	if strings.Contains(text, clientCompactionPromptMarker) {
 		return true
@@ -103,21 +106,32 @@ func extractContentText(raw json.RawMessage) string {
 	if len(raw) == 0 {
 		return ""
 	}
-	var text string
-	if json.Unmarshal(raw, &text) == nil {
-		return text
+	var value any
+	if json.Unmarshal(raw, &value) != nil {
+		return ""
 	}
-	var parts []struct {
-		Text string `json:"text"`
-	}
-	if json.Unmarshal(raw, &parts) == nil {
+	return extractContentTextValue(value)
+}
+
+func extractContentTextValue(content any) string {
+	switch value := content.(type) {
+	case string:
+		return value
+	case []any:
 		var builder strings.Builder
-		for _, part := range parts {
-			builder.WriteString(part.Text)
+		for _, part := range value {
+			entry, ok := part.(map[string]any)
+			if !ok {
+				continue
+			}
+			if text, ok := entry["text"].(string); ok {
+				builder.WriteString(text)
+			}
 		}
 		return builder.String()
+	default:
+		return ""
 	}
-	return ""
 }
 
 func applyTUICompactionQualitySkip(input *Input) {

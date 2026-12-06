@@ -515,57 +515,33 @@ func inspectQualityRequest(body []byte, operation audit.Operation) qualityReques
 	}
 }
 
-// qualityRequestIsConversationSummary recognizes the client's own context
-// compaction prompt. It is a text-only summarization turn, so a zero-reasoning
-// answer is valid and must not be treated as provider degradation.
+// qualityRequestIsConversationSummary reuses the adapter's compaction markers
+// for the quality-guard view. It scans the trailing window because a client can
+// append a system reminder after its compaction prompt; the adapter rewrite
+// keeps the stricter last-item rule so a stale prompt cannot change semantics.
 func qualityRequestIsConversationSummary(payload map[string]any) bool {
-	input, ok := payload["input"].([]any)
-	if !ok || len(input) == 0 {
+	return qualityTrailingCompactionPrompt(payload["input"]) || qualityTrailingCompactionPrompt(payload["messages"])
+}
+
+func qualityTrailingCompactionPrompt(raw any) bool {
+	items, ok := raw.([]any)
+	if !ok {
 		return false
 	}
-	start := len(input) - 8
+	start := len(items) - qualityCompactionPromptScanItems
 	if start < 0 {
 		start = 0
 	}
-	for index := len(input) - 1; index >= start; index-- {
-		item, ok := input[index].(map[string]any)
-		if !ok {
+	for index := len(items) - 1; index >= start; index-- {
+		item, ok := items[index].(map[string]any)
+		if !ok || jsonNodeString(item["role"]) != "user" {
 			continue
 		}
-		if !strings.EqualFold(strings.TrimSpace(jsonNodeString(item["role"])), "user") {
-			continue
-		}
-		text := strings.ToLower(qualityMessageText(item))
-		// Match the stable semantics (conversation summary + text-only/no tools)
-		// rather than one client version's exact wording.
-		if strings.Contains(text, "summary of the conversation") &&
-			(strings.Contains(text, "respond with text only") || strings.Contains(text, "do not call any tools")) {
+		if looksLikeCompactionPrompt(extractContentTextValue(item["content"])) {
 			return true
 		}
 	}
 	return false
-}
-
-func qualityMessageText(item map[string]any) string {
-	switch content := item["content"].(type) {
-	case string:
-		return content
-	case []any:
-		var builder strings.Builder
-		for _, part := range content {
-			entry, ok := part.(map[string]any)
-			if !ok {
-				continue
-			}
-			if text, ok := entry["text"].(string); ok {
-				builder.WriteString(text)
-				builder.WriteByte('\n')
-			}
-		}
-		return builder.String()
-	default:
-		return ""
-	}
 }
 
 func qualityHoldRequestEligible(input Input, route modeldomain.Route, operation audit.Operation, cfg QualityRetryRuntime) bool {

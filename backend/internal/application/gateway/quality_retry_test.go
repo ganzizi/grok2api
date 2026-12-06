@@ -189,7 +189,7 @@ func TestClassifyQualityHold(t *testing.T) {
 
 func TestInspectQualityRequestDetectsConversationSummary(t *testing.T) {
 	t.Parallel()
-	compaction := "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\nYour task is to create a detailed summary of the conversation so far, paying close attention to the user's explicit requests."
+	compaction := "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\nYour task is to create a detailed summary of the conversation so far, paying close attention to the user's explicit requests and your previous actions.\nwrap your analysis in <analysis> tags"
 	userMessage := func(text string) map[string]any {
 		return map[string]any{"role": "user", "content": []any{map[string]any{"type": "input_text", "text": text}}}
 	}
@@ -198,23 +198,32 @@ func TestInspectQualityRequestDetectsConversationSummary(t *testing.T) {
 		stale = append(stale, userMessage("next turn"))
 	}
 	tests := []struct {
-		name  string
-		input []any
-		want  bool
+		name     string
+		input    []any
+		messages []any
+		want     bool
 	}{
 		{name: "array content compaction prompt", input: []any{userMessage(compaction)}, want: true},
 		{name: "string content compaction prompt", input: []any{map[string]any{"role": "user", "content": compaction}}, want: true},
-		{name: "reworded text-only summary", input: []any{userMessage("Provide a summary of the conversation so far. Do not call any tools.")}, want: true},
+		{name: "messages compaction prompt", messages: []any{userMessage(compaction)}, want: true},
+		{name: "loose summary wording is not exempt", input: []any{userMessage("Provide a summary of the conversation so far. Do not call any tools.")}, want: false},
 		{name: "ordinary user message", input: []any{userMessage("summarize main.go")}, want: false},
 		{name: "assistant role ignored", input: []any{map[string]any{"role": "assistant", "content": compaction}}, want: false},
 		{name: "stale compaction prompt outside tail", input: stale, want: false},
 	}
 	for _, test := range tests {
-		body, err := json.Marshal(map[string]any{"input": test.input})
+		body := map[string]any{}
+		if test.input != nil {
+			body["input"] = test.input
+		}
+		if test.messages != nil {
+			body["messages"] = test.messages
+		}
+		encoded, err := json.Marshal(body)
 		if err != nil {
 			t.Fatal(err)
 		}
-		got := inspectQualityRequest(body, audit.OperationResponses).summaryRequest
+		got := inspectQualityRequest(encoded, audit.OperationResponses).summaryRequest
 		if got != test.want {
 			t.Fatalf("%s: summaryRequest = %v, want %v", test.name, got, test.want)
 		}
